@@ -36,6 +36,7 @@ struct ChannelsSummaryResponse {
     expires_at: String,
     expired: bool,
     key_id: String,
+    pqc_key_id: String,
     channels: BTreeMap<String, ChannelSummary>,
 }
 
@@ -55,7 +56,9 @@ struct ChannelLatestResponse {
     board: String,
     expires_at: String,
     key_id: String,
+    pqc_key_id: String,
     catalog_signature_ed25519: String,
+    catalog_signature_ml_dsa_87: String,
     codebase_url: String,
     release: ReleaseEntry,
 }
@@ -224,6 +227,7 @@ async fn handle_list_channels(State(state): State<AppState>) -> Response {
         expires_at: loaded.catalog.expires_at.to_rfc3339(),
         expired: now > loaded.catalog.expires_at,
         key_id: loaded.envelope.key_id.clone(),
+        pqc_key_id: loaded.envelope.pqc_key_id.clone(),
         channels,
     };
 
@@ -274,7 +278,9 @@ async fn handle_channel_latest(
         board: loaded.catalog.board.clone(),
         expires_at: loaded.catalog.expires_at.to_rfc3339(),
         key_id: loaded.envelope.key_id.clone(),
+        pqc_key_id: loaded.envelope.pqc_key_id.clone(),
         catalog_signature_ed25519: loaded.envelope.signature_ed25519.clone(),
+        catalog_signature_ml_dsa_87: loaded.envelope.signature_ml_dsa_87.clone(),
         codebase_url: state.storage.codebase_url(),
         release: release.clone(),
     };

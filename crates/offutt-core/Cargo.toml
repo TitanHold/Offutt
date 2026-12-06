@@ -11,6 +11,7 @@ description = "Core Omaha v3 protocol, cryptographic catalog signing, and storag
 base64.workspace = true
 chrono.workspace = true
 ed25519-dalek.workspace = true
+fips204.workspace = true
 hex.workspace = true
 hmac.workspace = true
 quick-xml.workspace = true

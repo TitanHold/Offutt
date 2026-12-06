@@ -2,14 +2,18 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use ed25519_dalek::{SigningKey, VerifyingKey};
+use fips204::ml_dsa_87;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
-use crate::crypto::{ed25519_key_id, sign_ed25519_b64, verify_ed25519_b64};
+use crate::crypto::{
+    ed25519_key_id, mldsa87_key_id, sign_ed25519_b64, sign_mldsa87_b64, verify_ed25519_b64,
+    verify_mldsa87_b64, CATALOG_MLDSA_CONTEXT,
+};
 use crate::error::{OffuttError, Result};
 use crate::version::ReleaseVersion;
 
-pub const CATALOG_SCHEMA_VERSION: u32 = 1;
+pub const CATALOG_SCHEMA_VERSION: u32 = 2;
 pub const DEFAULT_APP_ID: &str = "{717A4105-A3D6-46E2-9E41-717A41050001}";
 pub const DEFAULT_BOARD: &str = "amd64-titanium";
 pub const CANONICAL_CHANNELS: [&str; 4] = ["stable", "beta", "alpha", "canary"];
@@ -52,9 +56,12 @@ pub struct PayloadArtifact {
     pub size: u64,
     pub sha256_b64: String,
     pub sha256_hex: String,
+    pub sha512_b64: String,
+    pub sha512_hex: String,
     pub metadata_size: u64,
     pub metadata_signature_rsa: String,
     pub payload_signature_ed25519: String,
+    pub payload_signature_ml_dsa_87: String,
     pub is_delta: bool,
     pub source_version: Option<String>,
 }
@@ -64,6 +71,8 @@ pub struct SignedCatalogEnvelope {
     pub catalog_json: String,
     pub signature_ed25519: String,
     pub key_id: String,
+    pub signature_ml_dsa_87: String,
+    pub pqc_key_id: String,
 }
 
 pub fn normalize_channel_name(track: &str) -> String {
@@ -162,33 +171,48 @@ impl Catalog {
     }
 }
 
-pub fn sign_catalog(catalog: &Catalog, signing_key: &SigningKey) -> Result<SignedCatalogEnvelope> {
+pub fn sign_catalog(
+    catalog: &Catalog,
+    ed_signing_key: &SigningKey,
+    mldsa_signing_key: &ml_dsa_87::PrivateKey,
+    mldsa_verifying_key: &ml_dsa_87::PublicKey,
+) -> Result<SignedCatalogEnvelope> {
     catalog.validate()?;
     let catalog_json = serde_json::to_string_pretty(catalog)?;
-    let signature_ed25519 = sign_ed25519_b64(signing_key, catalog_json.as_bytes());
-    let key_id = ed25519_key_id(&signing_key.verifying_key());
+    let signature_ed25519 = sign_ed25519_b64(ed_signing_key, catalog_json.as_bytes());
+    let key_id = ed25519_key_id(&ed_signing_key.verifying_key());
+    let signature_ml_dsa_87 = sign_mldsa87_b64(
+        mldsa_signing_key,
+        catalog_json.as_bytes(),
+        CATALOG_MLDSA_CONTEXT,
+    )?;
+    let pqc_key_id = mldsa87_key_id(mldsa_verifying_key);
     Ok(SignedCatalogEnvelope {
         catalog_json,
         signature_ed25519,
         key_id,
+        signature_ml_dsa_87,
+        pqc_key_id,
     })
 }
 
 pub fn verify_and_decode(
     envelope: &SignedCatalogEnvelope,
-    verifying_key: &VerifyingKey,
+    ed_verifying_key: &VerifyingKey,
+    mldsa_verifying_key: &ml_dsa_87::PublicKey,
     now: DateTime<Utc>,
 ) -> Result<Catalog> {
-    verify_and_decode_with_options(envelope, verifying_key, now, false)
+    verify_and_decode_with_options(envelope, ed_verifying_key, mldsa_verifying_key, now, false)
 }
 
 pub fn verify_and_decode_with_options(
     envelope: &SignedCatalogEnvelope,
-    verifying_key: &VerifyingKey,
+    ed_verifying_key: &VerifyingKey,
+    mldsa_verifying_key: &ml_dsa_87::PublicKey,
     now: DateTime<Utc>,
     allow_expired: bool,
 ) -> Result<Catalog> {
-    let expected_key_id = ed25519_key_id(verifying_key);
+    let expected_key_id = ed25519_key_id(ed_verifying_key);
     let key_matches: bool = envelope
         .key_id
         .as_bytes()
@@ -196,15 +220,35 @@ pub fn verify_and_decode_with_options(
         .into();
     if !key_matches {
         return Err(OffuttError::InvalidSignature(format!(
-            "catalog key_id '{}' does not match verifying key '{}'",
+            "catalog key_id '{}' does not match Ed25519 verifying key '{}'",
             envelope.key_id, expected_key_id
         )));
     }
 
+    let expected_pqc_key_id = mldsa87_key_id(mldsa_verifying_key);
+    let pqc_key_matches: bool = envelope
+        .pqc_key_id
+        .as_bytes()
+        .ct_eq(expected_pqc_key_id.as_bytes())
+        .into();
+    if !pqc_key_matches {
+        return Err(OffuttError::InvalidSignature(format!(
+            "catalog pqc_key_id '{}' does not match ML-DSA-87 verifying key '{}'",
+            envelope.pqc_key_id, expected_pqc_key_id
+        )));
+    }
+
+    // Dual-verification invariant: BOTH Ed25519 and ML-DSA-87 must verify cleanly.
     verify_ed25519_b64(
-        verifying_key,
+        ed_verifying_key,
         envelope.catalog_json.as_bytes(),
         &envelope.signature_ed25519,
+    )?;
+    verify_mldsa87_b64(
+        mldsa_verifying_key,
+        envelope.catalog_json.as_bytes(),
+        CATALOG_MLDSA_CONTEXT,
+        &envelope.signature_ml_dsa_87,
     )?;
 
     let catalog: Catalog = serde_json::from_str(&envelope.catalog_json)?;
@@ -233,7 +277,7 @@ pub fn validate_epoch_monotonic(current_epoch: u64, candidate_epoch: u64) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::generate_ed25519_keypair;
+    use crate::crypto::{generate_ed25519_keypair, generate_mldsa87_keypair};
     use chrono::Duration;
 
     #[test]
@@ -244,8 +288,9 @@ mod tests {
     }
 
     #[test]
-    fn signs_verifies_and_enforces_expiry_and_tampering() {
-        let (sk, vk) = generate_ed25519_keypair();
+    fn signs_verifies_hybrid_pqc_and_enforces_expiry_and_tampering() {
+        let (ed_sk, ed_vk) = generate_ed25519_keypair();
+        let (pqc_pk, pqc_sk) = generate_mldsa87_keypair().unwrap();
         let now = Utc::now();
         let cat = Catalog::empty(
             DEFAULT_APP_ID.to_string(),
@@ -255,24 +300,35 @@ mod tests {
             now + Duration::hours(24),
         );
 
-        let env = sign_catalog(&cat, &sk).unwrap();
-        let decoded = verify_and_decode(&env, &vk, now + Duration::hours(1)).unwrap();
+        let env = sign_catalog(&cat, &ed_sk, &pqc_sk, &pqc_pk).unwrap();
+        let decoded = verify_and_decode(&env, &ed_vk, &pqc_pk, now + Duration::hours(1)).unwrap();
         assert_eq!(decoded.epoch, 1);
+        assert_eq!(decoded.schema_version, 2);
 
-        // Tamper detection
-        let mut tampered = env.clone();
-        tampered.catalog_json = tampered
+        // Tamper detection on JSON
+        let mut tampered_json = env.clone();
+        tampered_json.catalog_json = tampered_json
             .catalog_json
             .replace("\"epoch\": 1", "\"epoch\": 99");
-        assert!(verify_and_decode(&tampered, &vk, now).is_err());
+        assert!(verify_and_decode(&tampered_json, &ed_vk, &pqc_pk, now).is_err());
+
+        // Tamper detection if ONLY ML-DSA-87 signature is corrupted (even if Ed25519 is valid!)
+        let mut tampered_pqc = env.clone();
+        tampered_pqc.signature_ml_dsa_87 = "AAAA".into();
+        assert!(verify_and_decode(&tampered_pqc, &ed_vk, &pqc_pk, now).is_err());
+
+        // Tamper detection if ONLY Ed25519 signature is corrupted (even if ML-DSA-87 is valid!)
+        let mut tampered_ed = env.clone();
+        tampered_ed.signature_ed25519 = "AAAA".into();
+        assert!(verify_and_decode(&tampered_ed, &ed_vk, &pqc_pk, now).is_err());
 
         // Anti-freeze expiration enforcement
         let after_expiry = now + Duration::hours(25);
         assert!(matches!(
-            verify_and_decode(&env, &vk, after_expiry),
+            verify_and_decode(&env, &ed_vk, &pqc_pk, after_expiry),
             Err(OffuttError::CatalogExpired { .. })
         ));
-        assert!(verify_and_decode_with_options(&env, &vk, after_expiry, true).is_ok());
+        assert!(verify_and_decode_with_options(&env, &ed_vk, &pqc_pk, after_expiry, true).is_ok());
 
         // Monotonic epoch check
         assert!(validate_epoch_monotonic(5, 5).is_ok());

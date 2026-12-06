@@ -4,14 +4,14 @@ This guide covers air-gapped key generation, publishing releases with `offutt-ct
 
 ## 1. Generate Signing Keys (Air-Gapped Host)
 
-Keep private keys (`offutt-ed25519.key`, `update-payload-key.pem`) offline on a dedicated signing machine:
+Keep private keys (`offutt-ed25519.key`, `offutt-mldsa87.key`, `update-payload-key.pem`) offline on a dedicated signing machine:
 
 ```bash
 offutt-ctl keygen --out-dir ./offutt-keys --rsa-bits 4096
 ```
 
 Deploy only the public keys:
-- Copy `offutt-ed25519.pub` to `/etc/offutt/offutt-ed25519.pub` on the server and `/usr/share/update_engine/offutt-ed25519.pub` in the TitaniumOS image.
+- Copy `offutt-ed25519.pub` and `offutt-mldsa87.pub` to `/etc/offutt/` on the server and `/usr/share/update_engine/` in the TitaniumOS image.
 - Copy `update-payload-key.pub.pem` to `/usr/share/update_engine/update-payload-key.pub.pem` in the TitaniumOS image.
 
 ## 2. Initialize & Publish a Release
@@ -21,6 +21,8 @@ offutt-ctl init-catalog \
   --app-id '{717A4105-A3D6-46E2-9E41-717A41050001}' \
   --board amd64-titanium \
   --ed25519-key ./offutt-keys/offutt-ed25519.key \
+  --mldsa87-key ./offutt-keys/offutt-mldsa87.key \
+  --mldsa87-pubkey ./offutt-keys/offutt-mldsa87.pub \
   --rsa-pubkey ./offutt-keys/update-payload-key.pub.pem \
   --out ./catalog.json \
   --ttl-hours 168
@@ -33,6 +35,8 @@ offutt-ctl publish \
   --metadata-size 65536 \
   --rsa-key ./offutt-keys/update-payload-key.pem \
   --ed25519-key ./offutt-keys/offutt-ed25519.key \
+  --mldsa87-key ./offutt-keys/offutt-mldsa87.key \
+  --mldsa87-pubkey ./offutt-keys/offutt-mldsa87.pub \
   --storage-dir /var/lib/offutt/payloads \
   --ttl-hours 168
 ```
@@ -40,13 +44,16 @@ offutt-ctl publish \
 Verify locally before pushing `catalog.json` to the online server:
 
 ```bash
-offutt-ctl verify-catalog --catalog ./catalog.json --pubkey ./offutt-keys/offutt-ed25519.pub
+offutt-ctl verify-catalog \
+  --catalog ./catalog.json \
+  --pubkey ./offutt-keys/offutt-ed25519.pub \
+  --mldsa87-pubkey ./offutt-keys/offutt-mldsa87.pub
 offutt-ctl inspect --catalog ./catalog.json
 ```
 
 ## 3. Running `offutt-server`
 
-Copy `config/offutt.example.toml` to `/etc/offutt/offutt.toml`, configure `[storage]`, and run:
+Copy `config/offutt.example.toml` to `/etc/offutt/offutt.toml`, ensure both `ed25519_pubkey_path` and `ml_dsa_87_pubkey_path` point to `/etc/offutt/offutt-ed25519.pub` and `/etc/offutt/offutt-mldsa87.pub`, configure `[storage]`, and run:
 
 ### Systemd (Bare-Metal / VM)
 
@@ -92,4 +99,12 @@ s3_public_base_url = "https://dl.offutt.ca"
 s3_presign_ttl_secs = 900
 ```
 
-Put TLS termination (Nginx, Caddy, or Cloudflare Tunnel) in front of `127.0.0.1:8080` and bind `https://offutt.ca`.
+## 5. Post-Quantum TLS 1.3 Reverse Proxy (`https://offutt.ca`)
+
+Terminate TLS on Nginx (OpenSSL 3.5+ / BoringSSL), Caddy, or Cloudflare Edge in front of `127.0.0.1:8080` with **TLS 1.3** and hybrid post-quantum key agreement (`X25519MLKEM768`) enabled so update polling resists "Harvest Now, Decrypt Later" metadata traffic analysis:
+
+```nginx
+ssl_protocols TLSv1.3 TLSv1.2;
+ssl_ecdh_curve X25519MLKEM768:X25519:prime256v1;
+ssl_prefer_server_ciphers off;
+```

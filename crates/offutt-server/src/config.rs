@@ -37,6 +37,7 @@ impl Default for ServerSection {
 pub struct CatalogSection {
     pub path: PathBuf,
     pub ed25519_pubkey_path: PathBuf,
+    pub ml_dsa_87_pubkey_path: PathBuf,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -115,6 +116,11 @@ impl OffuttConfig {
         if let Ok(v) = std::env::var("OFFUTT_ED25519_PUBKEY_PATH") {
             if !v.trim().is_empty() {
                 self.catalog.ed25519_pubkey_path = PathBuf::from(v);
+            }
+        }
+        if let Ok(v) = std::env::var("OFFUTT_MLDSA87_PUBKEY_PATH") {
+            if !v.trim().is_empty() {
+                self.catalog.ml_dsa_87_pubkey_path = PathBuf::from(v);
             }
         }
         if let Ok(v) = std::env::var("OFFUTT_STORAGE_LOCAL_DIR") {

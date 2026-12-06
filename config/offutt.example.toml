@@ -7,6 +7,7 @@ public_base_url = "https://offutt.ca"
 [catalog]
 path = "/var/lib/offutt/catalog.json"
 ed25519_pubkey_path = "/etc/offutt/offutt-ed25519.pub"
+ml_dsa_87_pubkey_path = "/etc/offutt/offutt-mldsa87.pub"
 
 [storage]
 # Supported backends: "local" or "s3" (compatible with Cloudflare R2 & S3)

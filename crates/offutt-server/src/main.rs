@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use chrono::Utc;
-use offutt_core::crypto::load_ed25519_verifying_key;
+use offutt_core::crypto::{load_ed25519_verifying_key, load_mldsa87_public_key};
 use offutt_server::build_router;
 use offutt_server::config::OffuttConfig;
 use offutt_server::state::{load_and_verify_catalog, AppState};
@@ -32,10 +32,18 @@ async fn main() -> Result<()> {
                 config.catalog.ed25519_pubkey_path.display()
             )
         })?;
+    let pqc_verifying_key = load_mldsa87_public_key(&config.catalog.ml_dsa_87_pubkey_path)
+        .with_context(|| {
+            format!(
+                "failed to load ML-DSA-87 public key '{}'",
+                config.catalog.ml_dsa_87_pubkey_path.display()
+            )
+        })?;
 
     let loaded = load_and_verify_catalog(
         &config.catalog.path,
         &verifying_key,
+        &pqc_verifying_key,
         Utc::now(),
         config.security.enforce_catalog_expiry,
     )?;
@@ -44,7 +52,9 @@ async fn main() -> Result<()> {
         epoch = loaded.catalog.epoch,
         board = %loaded.catalog.board,
         expires_at = %loaded.catalog.expires_at,
-        "verified initial signed Offutt catalog"
+        key_id = %loaded.envelope.key_id,
+        pqc_key_id = %loaded.envelope.pqc_key_id,
+        "verified initial hybrid-signed Offutt catalog"
     );
 
     let storage = config.build_storage_backend()?;
@@ -52,6 +62,7 @@ async fn main() -> Result<()> {
         loaded,
         storage,
         verifying_key,
+        pqc_verifying_key,
         config.security.enforce_catalog_expiry,
         config.security.max_omaha_body_bytes,
     );

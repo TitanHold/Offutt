@@ -480,6 +480,15 @@ pub fn render_omaha_response(outcomes: &[OmahaAppOutcome], now: DateTime<Utc>) -
                 action.push_attribute(("IsDeltaPayload", is_delta));
                 action.push_attribute(("MaxDaysToScatter", scatter.as_str()));
                 action.push_attribute(("DisablePayloadBackoff", "false"));
+                action.push_attribute(("OffuttSha512", dir.payload.sha512_b64.as_str()));
+                action.push_attribute((
+                    "OffuttSignatureEd25519",
+                    dir.payload.payload_signature_ed25519.as_str(),
+                ));
+                action.push_attribute((
+                    "OffuttSignatureMlDsa87",
+                    dir.payload.payload_signature_ml_dsa_87.as_str(),
+                ));
                 if let Some(ref deadline) = dir.deadline {
                     action.push_attribute(("deadline", deadline.as_str()));
                 }
@@ -523,9 +532,12 @@ mod tests {
             size: 1_048_576,
             sha256_b64: "AAAA".into(),
             sha256_hex: "0000".into(),
+            sha512_b64: "AAAA512".into(),
+            sha512_hex: "0000512".into(),
             metadata_size: 4096,
             metadata_signature_rsa: "RSASIG_FULL".into(),
             payload_signature_ed25519: "EDSIG_FULL".into(),
+            payload_signature_ml_dsa_87: "PQCSIG_FULL".into(),
             is_delta: false,
             source_version: None,
         };
@@ -534,9 +546,12 @@ mod tests {
             size: 131_072,
             sha256_b64: "BBBB".into(),
             sha256_hex: "1111".into(),
+            sha512_b64: "BBBB512".into(),
+            sha512_hex: "1111512".into(),
             metadata_size: 2048,
             metadata_signature_rsa: "RSASIG_DELTA".into(),
             payload_signature_ed25519: "EDSIG_DELTA".into(),
+            payload_signature_ml_dsa_87: "PQCSIG_DELTA".into(),
             is_delta: true,
             source_version: Some("2026.12.04.0".into()),
         };
@@ -617,6 +632,9 @@ mod tests {
                     render_omaha_response(&[OmahaAppOutcome::UpdateAvailable(dir)], now).unwrap();
                 assert!(xml.contains("IsDeltaPayload=\"true\""));
                 assert!(xml.contains("MetadataSignatureRsa=\"RSASIG_DELTA\""));
+                assert!(xml.contains("OffuttSha512=\"BBBB512\""));
+                assert!(xml.contains("OffuttSignatureEd25519=\"EDSIG_DELTA\""));
+                assert!(xml.contains("OffuttSignatureMlDsa87=\"PQCSIG_DELTA\""));
             }
             other => panic!("unexpected outcome: {other:?}"),
         }

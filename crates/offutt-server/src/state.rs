@@ -6,6 +6,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use ed25519_dalek::VerifyingKey;
+use fips204::ml_dsa_87;
 use offutt_core::catalog::{
     validate_epoch_monotonic, verify_and_decode_with_options, Catalog, PayloadArtifact,
     SignedCatalogEnvelope,
@@ -35,6 +36,7 @@ pub struct AppState {
     pub catalog: Arc<RwLock<LoadedCatalog>>,
     pub storage: StorageBackend,
     pub verifying_key: VerifyingKey,
+    pub pqc_verifying_key: ml_dsa_87::PublicKey,
     pub enforce_catalog_expiry: bool,
     pub max_omaha_body_bytes: usize,
     pub metrics: Arc<ServerMetrics>,
@@ -45,6 +47,7 @@ impl AppState {
         loaded: LoadedCatalog,
         storage: StorageBackend,
         verifying_key: VerifyingKey,
+        pqc_verifying_key: ml_dsa_87::PublicKey,
         enforce_catalog_expiry: bool,
         max_omaha_body_bytes: usize,
     ) -> Self {
@@ -52,6 +55,7 @@ impl AppState {
             catalog: Arc::new(RwLock::new(loaded)),
             storage,
             verifying_key,
+            pqc_verifying_key,
             enforce_catalog_expiry,
             max_omaha_body_bytes,
             metrics: Arc::new(ServerMetrics::default()),
@@ -63,6 +67,7 @@ impl AppState {
         match load_and_verify_catalog(
             catalog_path,
             &self.verifying_key,
+            &self.pqc_verifying_key,
             now,
             self.enforce_catalog_expiry,
         ) {
@@ -89,6 +94,7 @@ impl AppState {
 pub fn load_and_verify_catalog(
     catalog_path: &Path,
     verifying_key: &VerifyingKey,
+    pqc_verifying_key: &ml_dsa_87::PublicKey,
     now: DateTime<Utc>,
     enforce_expiry: bool,
 ) -> Result<LoadedCatalog> {
@@ -96,13 +102,19 @@ pub fn load_and_verify_catalog(
         .with_context(|| format!("failed to read catalog '{}'", catalog_path.display()))?;
     let envelope: SignedCatalogEnvelope = serde_json::from_str(&raw)
         .with_context(|| format!("failed to parse catalog JSON '{}'", catalog_path.display()))?;
-    let catalog = verify_and_decode_with_options(&envelope, verifying_key, now, !enforce_expiry)
-        .with_context(|| {
-            format!(
-                "catalog verification failed for '{}'",
-                catalog_path.display()
-            )
-        })?;
+    let catalog = verify_and_decode_with_options(
+        &envelope,
+        verifying_key,
+        pqc_verifying_key,
+        now,
+        !enforce_expiry,
+    )
+    .with_context(|| {
+        format!(
+            "catalog verification failed for '{}'",
+            catalog_path.display()
+        )
+    })?;
     Ok(LoadedCatalog {
         envelope,
         catalog,

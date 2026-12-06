@@ -12,8 +12,8 @@ use offutt_core::catalog::{
     DEFAULT_APP_ID, DEFAULT_BOARD,
 };
 use offutt_core::crypto::{
-    generate_ed25519_keypair, generate_rsa_keypair, sha256_file, sha256_prefix,
-    sign_payload_ed25519, sign_rsa_sha256_digest_b64,
+    generate_ed25519_keypair, generate_mldsa87_keypair, generate_rsa_keypair, sha256_file,
+    sha256_prefix, sign_payload_ed25519, sign_payload_mldsa87, sign_rsa_sha256_digest_b64,
 };
 use offutt_core::StorageBackend;
 use offutt_server::state::LoadedCatalog;
@@ -43,6 +43,7 @@ fn build_fixture(expired: bool) -> TestFixture {
     fs::create_dir_all(&payloads_dir).unwrap();
 
     let (ed_sk, ed_vk) = generate_ed25519_keypair();
+    let (pqc_pk, pqc_sk) = generate_mldsa87_keypair().unwrap();
     let (rsa_sk, rsa_pk) = generate_rsa_keypair(2048).unwrap();
     let rsa_pub_pem = rsa_pk.to_public_key_pem(LineEnding::LF).unwrap();
 
@@ -60,9 +61,12 @@ fn build_fixture(expired: bool) -> TestFixture {
         size: full_digest.size,
         sha256_b64: full_digest.sha256_b64.clone(),
         sha256_hex: full_digest.sha256_hex.clone(),
+        sha512_b64: full_digest.sha512_b64.clone(),
+        sha512_hex: full_digest.sha512_hex.clone(),
         metadata_size: 16,
         metadata_signature_rsa: sign_rsa_sha256_digest_b64(&rsa_sk, &full_meta_digest).unwrap(),
         payload_signature_ed25519: sign_payload_ed25519(&ed_sk, &full_digest),
+        payload_signature_ml_dsa_87: sign_payload_mldsa87(&pqc_sk, &full_digest).unwrap(),
         is_delta: false,
         source_version: None,
     };
@@ -81,9 +85,12 @@ fn build_fixture(expired: bool) -> TestFixture {
         size: delta_digest.size,
         sha256_b64: delta_digest.sha256_b64.clone(),
         sha256_hex: delta_digest.sha256_hex.clone(),
+        sha512_b64: delta_digest.sha512_b64.clone(),
+        sha512_hex: delta_digest.sha512_hex.clone(),
         metadata_size: 12,
         metadata_signature_rsa: sign_rsa_sha256_digest_b64(&rsa_sk, &delta_meta_digest).unwrap(),
         payload_signature_ed25519: sign_payload_ed25519(&ed_sk, &delta_digest),
+        payload_signature_ml_dsa_87: sign_payload_mldsa87(&pqc_sk, &delta_digest).unwrap(),
         is_delta: true,
         source_version: Some("2026.12.04.0".into()),
     };
@@ -130,7 +137,7 @@ fn build_fixture(expired: bool) -> TestFixture {
         },
     );
 
-    let envelope: SignedCatalogEnvelope = sign_catalog(&catalog, &ed_sk).unwrap();
+    let envelope: SignedCatalogEnvelope = sign_catalog(&catalog, &ed_sk, &pqc_sk, &pqc_pk).unwrap();
     let loaded = LoadedCatalog {
         envelope,
         catalog,
@@ -140,7 +147,7 @@ fn build_fixture(expired: bool) -> TestFixture {
         root_dir: payloads_dir,
         public_base_url: "https://offutt.ca".into(),
     };
-    let app_state = AppState::new(loaded, storage, ed_vk, true, 64 * 1024);
+    let app_state = AppState::new(loaded, storage, ed_vk, pqc_pk, true, 64 * 1024);
 
     TestFixture {
         temp_dir,
@@ -218,6 +225,9 @@ async fn omaha_serves_delta_full_noupdate_and_security_headers() {
     .unwrap();
     assert!(body.contains("status=\"ok\""));
     assert!(body.contains("IsDeltaPayload=\"true\""));
+    assert!(body.contains("OffuttSha512="));
+    assert!(body.contains("OffuttSignatureEd25519="));
+    assert!(body.contains("OffuttSignatureMlDsa87="));
     assert!(body.contains("titaniumos-2026.12.04.0-to-2026.12.05.0-delta.bin"));
     assert!(body.contains("https://offutt.ca/payloads/"));
 
@@ -405,6 +415,8 @@ async fn payload_range_serving_json_apis_and_traversal_blocking() {
         serde_json::from_slice(&ch_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(ch_json["epoch"], 4);
     assert_eq!(ch_json["release"]["version"], "2026.12.05.0");
+    assert!(ch_json["pqc_key_id"].as_str().is_some());
+    assert!(ch_json["catalog_signature_ml_dsa_87"].as_str().is_some());
 
     let raw_cat = app
         .oneshot(

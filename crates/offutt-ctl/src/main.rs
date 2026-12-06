@@ -11,10 +11,12 @@ use offutt_core::catalog::{
     PayloadArtifact, ReleaseEntry, SignedCatalogEnvelope, DEFAULT_APP_ID, DEFAULT_BOARD,
 };
 use offutt_core::crypto::{
-    generate_ed25519_keypair, generate_rsa_keypair, load_ed25519_signing_key,
-    load_ed25519_verifying_key, load_rsa_private_key, load_rsa_public_key, save_ed25519_keys,
-    save_rsa_keys, sha256_file, sha256_prefix, sign_payload_ed25519, sign_rsa_sha256_digest_b64,
-    verify_payload_ed25519, verify_rsa_sha256_digest_b64,
+    generate_ed25519_keypair, generate_mldsa87_keypair, generate_rsa_keypair,
+    load_ed25519_signing_key, load_ed25519_verifying_key, load_mldsa87_private_key,
+    load_mldsa87_public_key, load_rsa_private_key, load_rsa_public_key, save_ed25519_keys,
+    save_mldsa87_keys, save_rsa_keys, sha256_file, sha256_prefix, sign_payload_ed25519,
+    sign_payload_mldsa87, sign_rsa_sha256_digest_b64, verify_payload_ed25519,
+    verify_payload_mldsa87, verify_rsa_sha256_digest_b64,
 };
 use offutt_core::{validate_payload_filename, ReleaseVersion};
 use rsa::pkcs8::{EncodePublicKey, LineEnding};
@@ -24,7 +26,7 @@ use serde::Serialize;
 #[command(
     name = "offutt-ctl",
     version,
-    about = "Cryptographic release signing and catalog CLI for Offutt / TitaniumOS"
+    about = "Cryptographic hybrid PQC release signing and catalog CLI for Offutt / TitaniumOS"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -33,7 +35,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Generate Ed25519 catalog keys and RSA payload signing keys.
+    /// Generate Ed25519 + FIPS 204 ML-DSA-87 catalog/payload keys and RSA payload signing keys.
     Keygen {
         #[arg(long)]
         out_dir: PathBuf,
@@ -41,7 +43,7 @@ enum Commands {
         rsa_bits: usize,
     },
 
-    /// Initialize an empty signed release catalog (epoch 1).
+    /// Initialize an empty hybrid-signed release catalog (epoch 1, schema v2).
     InitCatalog {
         #[arg(long, default_value = DEFAULT_APP_ID)]
         app_id: String,
@@ -50,6 +52,10 @@ enum Commands {
         #[arg(long)]
         ed25519_key: PathBuf,
         #[arg(long)]
+        mldsa87_key: PathBuf,
+        #[arg(long)]
+        mldsa87_pubkey: PathBuf,
+        #[arg(long)]
         rsa_pubkey: PathBuf,
         #[arg(long)]
         out: PathBuf,
@@ -57,7 +63,7 @@ enum Commands {
         ttl_hours: i64,
     },
 
-    /// Sign a single ChromiumOS update payload and emit JSON metadata.
+    /// Sign a single ChromiumOS update payload with RSA, Ed25519, and ML-DSA-87 and emit JSON metadata.
     SignPayload {
         #[arg(long)]
         file: PathBuf,
@@ -66,10 +72,12 @@ enum Commands {
         #[arg(long)]
         ed25519_key: PathBuf,
         #[arg(long)]
+        mldsa87_key: PathBuf,
+        #[arg(long)]
         metadata_size: Option<u64>,
     },
 
-    /// Sign and publish a full or delta payload into a signed catalog.
+    /// Sign and publish a full or delta payload into a hybrid-signed catalog.
     Publish {
         #[arg(long)]
         catalog: PathBuf,
@@ -83,6 +91,10 @@ enum Commands {
         rsa_key: PathBuf,
         #[arg(long)]
         ed25519_key: PathBuf,
+        #[arg(long)]
+        mldsa87_key: PathBuf,
+        #[arg(long)]
+        mldsa87_pubkey: PathBuf,
         #[arg(long)]
         delta_from: Option<String>,
         #[arg(long)]
@@ -103,17 +115,19 @@ enum Commands {
         release_notes_url: Option<String>,
     },
 
-    /// Verify a signed catalog envelope against an Ed25519 public key.
+    /// Verify a hybrid-signed catalog envelope against both Ed25519 and ML-DSA-87 public keys.
     VerifyCatalog {
         #[arg(long)]
         catalog: PathBuf,
         #[arg(long)]
         pubkey: PathBuf,
         #[arg(long)]
+        mldsa87_pubkey: PathBuf,
+        #[arg(long)]
         allow_expired: bool,
     },
 
-    /// Verify a payload file against RSA metadata signature, Ed25519 signature, and optional SHA-256.
+    /// Verify a payload file against RSA metadata, Ed25519, ML-DSA-87, and optional SHA-256/SHA-512.
     VerifyPayload {
         #[arg(long)]
         file: PathBuf,
@@ -122,13 +136,19 @@ enum Commands {
         #[arg(long)]
         ed25519_pubkey: PathBuf,
         #[arg(long)]
+        mldsa87_pubkey: PathBuf,
+        #[arg(long)]
         metadata_sig: String,
         #[arg(long)]
         payload_sig: String,
         #[arg(long)]
+        mldsa87_sig: String,
+        #[arg(long)]
         metadata_size: Option<u64>,
         #[arg(long)]
         expected_sha256: Option<String>,
+        #[arg(long)]
+        expected_sha512: Option<String>,
     },
 
     /// Inspect channels, versions, and payload artifacts in a catalog file.
@@ -144,9 +164,12 @@ struct SignedPayloadSummary {
     size: u64,
     sha256_b64: String,
     sha256_hex: String,
+    sha512_b64: String,
+    sha512_hex: String,
     metadata_size: u64,
     metadata_signature_rsa: String,
     payload_signature_ed25519: String,
+    payload_signature_ml_dsa_87: String,
 }
 
 fn main() -> Result<()> {
@@ -157,16 +180,28 @@ fn main() -> Result<()> {
             app_id,
             board,
             ed25519_key,
+            mldsa87_key,
+            mldsa87_pubkey,
             rsa_pubkey,
             out,
             ttl_hours,
-        } => cmd_init_catalog(&app_id, &board, &ed25519_key, &rsa_pubkey, &out, ttl_hours),
+        } => cmd_init_catalog(
+            &app_id,
+            &board,
+            &ed25519_key,
+            &mldsa87_key,
+            &mldsa87_pubkey,
+            &rsa_pubkey,
+            &out,
+            ttl_hours,
+        ),
         Commands::SignPayload {
             file,
             rsa_key,
             ed25519_key,
+            mldsa87_key,
             metadata_size,
-        } => cmd_sign_payload(&file, &rsa_key, &ed25519_key, metadata_size),
+        } => cmd_sign_payload(&file, &rsa_key, &ed25519_key, &mldsa87_key, metadata_size),
         Commands::Publish {
             catalog,
             channel,
@@ -174,6 +209,8 @@ fn main() -> Result<()> {
             file,
             rsa_key,
             ed25519_key,
+            mldsa87_key,
+            mldsa87_pubkey,
             delta_from,
             min_version,
             rollout_pct,
@@ -190,6 +227,8 @@ fn main() -> Result<()> {
             file,
             rsa_key,
             ed25519_key,
+            mldsa87_key,
+            mldsa87_pubkey,
             delta_from,
             min_version,
             rollout_pct,
@@ -203,25 +242,32 @@ fn main() -> Result<()> {
         Commands::VerifyCatalog {
             catalog,
             pubkey,
+            mldsa87_pubkey,
             allow_expired,
-        } => cmd_verify_catalog(&catalog, &pubkey, allow_expired),
+        } => cmd_verify_catalog(&catalog, &pubkey, &mldsa87_pubkey, allow_expired),
         Commands::VerifyPayload {
             file,
             rsa_pubkey,
             ed25519_pubkey,
+            mldsa87_pubkey,
             metadata_sig,
             payload_sig,
+            mldsa87_sig,
             metadata_size,
             expected_sha256,
-        } => cmd_verify_payload(
-            &file,
-            &rsa_pubkey,
-            &ed25519_pubkey,
-            &metadata_sig,
-            &payload_sig,
+            expected_sha512,
+        } => cmd_verify_payload(VerifyPayloadArgs {
+            file,
+            rsa_pubkey,
+            ed25519_pubkey,
+            mldsa87_pubkey,
+            metadata_sig,
+            payload_sig,
+            mldsa87_sig,
             metadata_size,
-            expected_sha256.as_deref(),
-        ),
+            expected_sha256,
+            expected_sha512,
+        }),
         Commands::Inspect { catalog } => cmd_inspect(&catalog),
     }
 }
@@ -235,6 +281,14 @@ fn cmd_keygen(out_dir: &Path, rsa_bits: usize) -> Result<()> {
         &out_dir.join("offutt-ed25519.pub"),
     )?;
 
+    let (pqc_pk, pqc_sk) = generate_mldsa87_keypair()?;
+    save_mldsa87_keys(
+        &pqc_pk,
+        &pqc_sk,
+        &out_dir.join("offutt-mldsa87.key"),
+        &out_dir.join("offutt-mldsa87.pub"),
+    )?;
+
     let (rsa_sk, _) = generate_rsa_keypair(rsa_bits)?;
     save_rsa_keys(
         &rsa_sk,
@@ -242,18 +296,26 @@ fn cmd_keygen(out_dir: &Path, rsa_bits: usize) -> Result<()> {
         &out_dir.join("update-payload-key.pub.pem"),
     )?;
 
-    println!("Generated Offutt signing keys in {}:", out_dir.display());
+    println!(
+        "Generated Offutt hybrid PQC signing keys in {}:",
+        out_dir.display()
+    );
     println!("  offutt-ed25519.key         (mode 0600, keep offline)");
     println!("  offutt-ed25519.pub         (deploy to offutt-server & device)");
+    println!("  offutt-mldsa87.key         (mode 0600, FIPS 204 ML-DSA-87, keep offline)");
+    println!("  offutt-mldsa87.pub         (deploy to offutt-server & /usr/share/update_engine/)");
     println!("  update-payload-key.pem     (mode 0600, RSA-{rsa_bits}, keep offline)");
     println!("  update-payload-key.pub.pem (deploy to /usr/share/update_engine/)");
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_init_catalog(
     app_id: &str,
     board: &str,
     ed25519_key: &Path,
+    mldsa87_key: &Path,
+    mldsa87_pubkey: &Path,
     rsa_pubkey: &Path,
     out: &Path,
     ttl_hours: i64,
@@ -261,7 +323,9 @@ fn cmd_init_catalog(
     if ttl_hours <= 0 {
         bail!("--ttl-hours must be positive");
     }
-    let signing_key = load_ed25519_signing_key(ed25519_key)?;
+    let ed_sk = load_ed25519_signing_key(ed25519_key)?;
+    let pqc_sk = load_mldsa87_private_key(mldsa87_key)?;
+    let pqc_pk = load_mldsa87_public_key(mldsa87_pubkey)?;
     let rsa_pk = load_rsa_public_key(rsa_pubkey)?;
     let rsa_pem = rsa_pk.to_public_key_pem(LineEnding::LF)?;
 
@@ -273,12 +337,13 @@ fn cmd_init_catalog(
         now,
         now + Duration::hours(ttl_hours),
     );
-    let envelope = sign_catalog(&catalog, &signing_key)?;
+    let envelope = sign_catalog(&catalog, &ed_sk, &pqc_sk, &pqc_pk)?;
     write_json_atomic(out, &envelope)?;
     println!(
-        "Initialized signed catalog at {} (epoch 1, key_id {})",
+        "Initialized hybrid-signed catalog at {} (epoch 1, key_id {}, pqc_key_id {})",
         out.display(),
-        envelope.key_id
+        envelope.key_id,
+        envelope.pqc_key_id
     );
     Ok(())
 }
@@ -287,10 +352,12 @@ fn cmd_sign_payload(
     file: &Path,
     rsa_key_path: &Path,
     ed25519_key_path: &Path,
+    mldsa87_key_path: &Path,
     metadata_size: Option<u64>,
 ) -> Result<()> {
     let rsa_key = load_rsa_private_key(rsa_key_path)?;
     let ed_key = load_ed25519_signing_key(ed25519_key_path)?;
+    let pqc_key = load_mldsa87_private_key(mldsa87_key_path)?;
     let filename = extract_filename(file)?;
 
     let digest = sha256_file(file)?;
@@ -298,15 +365,19 @@ fn cmd_sign_payload(
     let meta_digest = sha256_prefix(file, eff_meta_size)?;
     let metadata_signature_rsa = sign_rsa_sha256_digest_b64(&rsa_key, &meta_digest)?;
     let payload_signature_ed25519 = sign_payload_ed25519(&ed_key, &digest);
+    let payload_signature_ml_dsa_87 = sign_payload_mldsa87(&pqc_key, &digest)?;
 
     let summary = SignedPayloadSummary {
         filename,
         size: digest.size,
         sha256_b64: digest.sha256_b64,
         sha256_hex: digest.sha256_hex,
+        sha512_b64: digest.sha512_b64,
+        sha512_hex: digest.sha512_hex,
         metadata_size: eff_meta_size,
         metadata_signature_rsa,
         payload_signature_ed25519,
+        payload_signature_ml_dsa_87,
     };
     println!("{}", serde_json::to_string_pretty(&summary)?);
     Ok(())
@@ -319,6 +390,8 @@ struct PublishArgs {
     file: PathBuf,
     rsa_key: PathBuf,
     ed25519_key: PathBuf,
+    mldsa87_key: PathBuf,
+    mldsa87_pubkey: PathBuf,
     delta_from: Option<String>,
     min_version: Option<String>,
     rollout_pct: u8,
@@ -344,29 +417,35 @@ fn cmd_publish(args: PublishArgs) -> Result<()> {
 
     let rsa_key = load_rsa_private_key(&args.rsa_key)?;
     let ed_key = load_ed25519_signing_key(&args.ed25519_key)?;
-    let verifying_key = ed_key.verifying_key();
+    let ed_vk = ed_key.verifying_key();
+    let pqc_sk = load_mldsa87_private_key(&args.mldsa87_key)?;
+    let pqc_pk = load_mldsa87_public_key(&args.mldsa87_pubkey)?;
 
     let raw_env = fs::read_to_string(&args.catalog)
         .with_context(|| format!("failed to read catalog '{}'", args.catalog.display()))?;
     let envelope: SignedCatalogEnvelope = serde_json::from_str(&raw_env)?;
     let now = Utc::now();
-    let mut catalog = verify_and_decode_with_options(&envelope, &verifying_key, now, true)
-        .context("existing catalog failed Ed25519 signature verification")?;
+    let mut catalog = verify_and_decode_with_options(&envelope, &ed_vk, &pqc_pk, now, true)
+        .context("existing catalog failed hybrid Ed25519 + ML-DSA-87 verification")?;
 
     let digest = sha256_file(&args.file)?;
     let eff_meta_size = args.metadata_size.unwrap_or(digest.size);
     let meta_digest = sha256_prefix(&args.file, eff_meta_size)?;
     let metadata_signature_rsa = sign_rsa_sha256_digest_b64(&rsa_key, &meta_digest)?;
     let payload_signature_ed25519 = sign_payload_ed25519(&ed_key, &digest);
+    let payload_signature_ml_dsa_87 = sign_payload_mldsa87(&pqc_sk, &digest)?;
 
     let artifact = PayloadArtifact {
         filename: filename.clone(),
         size: digest.size,
         sha256_b64: digest.sha256_b64,
         sha256_hex: digest.sha256_hex,
+        sha512_b64: digest.sha512_b64,
+        sha512_hex: digest.sha512_hex,
         metadata_size: eff_meta_size,
         metadata_signature_rsa,
         payload_signature_ed25519,
+        payload_signature_ml_dsa_87,
         is_delta: args.delta_from.is_some(),
         source_version: args.delta_from.clone(),
     };
@@ -439,7 +518,7 @@ fn cmd_publish(args: PublishArgs) -> Result<()> {
     catalog.generated_at = now;
     catalog.expires_at = now + Duration::hours(args.ttl_hours);
 
-    let updated_envelope = sign_catalog(&catalog, &ed_key)?;
+    let updated_envelope = sign_catalog(&catalog, &ed_key, &pqc_sk, &pqc_pk)?;
     write_json_atomic(&args.catalog, &updated_envelope)?;
 
     println!(
@@ -458,37 +537,50 @@ fn cmd_publish(args: PublishArgs) -> Result<()> {
     Ok(())
 }
 
-fn cmd_verify_catalog(catalog_path: &Path, pubkey_path: &Path, allow_expired: bool) -> Result<()> {
-    let verifying_key = load_ed25519_verifying_key(pubkey_path)?;
+fn cmd_verify_catalog(
+    catalog_path: &Path,
+    pubkey_path: &Path,
+    mldsa87_pubkey_path: &Path,
+    allow_expired: bool,
+) -> Result<()> {
+    let ed_vk = load_ed25519_verifying_key(pubkey_path)?;
+    let pqc_pk = load_mldsa87_public_key(mldsa87_pubkey_path)?;
     let raw = fs::read_to_string(catalog_path)?;
     let envelope: SignedCatalogEnvelope = serde_json::from_str(&raw)?;
     let catalog =
-        verify_and_decode_with_options(&envelope, &verifying_key, Utc::now(), allow_expired)?;
+        verify_and_decode_with_options(&envelope, &ed_vk, &pqc_pk, Utc::now(), allow_expired)?;
     println!(
-        "Catalog OK: app_id={} board={} epoch={} key_id={} expires_at={}",
+        "Catalog OK: app_id={} board={} epoch={} key_id={} pqc_key_id={} expires_at={}",
         catalog.app_id,
         catalog.board,
         catalog.epoch,
         envelope.key_id,
+        envelope.pqc_key_id,
         catalog.expires_at.to_rfc3339()
     );
     Ok(())
 }
 
-fn cmd_verify_payload(
-    file: &Path,
-    rsa_pubkey_path: &Path,
-    ed25519_pubkey_path: &Path,
-    metadata_sig: &str,
-    payload_sig: &str,
+struct VerifyPayloadArgs {
+    file: PathBuf,
+    rsa_pubkey: PathBuf,
+    ed25519_pubkey: PathBuf,
+    mldsa87_pubkey: PathBuf,
+    metadata_sig: String,
+    payload_sig: String,
+    mldsa87_sig: String,
     metadata_size: Option<u64>,
-    expected_sha256: Option<&str>,
-) -> Result<()> {
-    let rsa_pk = load_rsa_public_key(rsa_pubkey_path)?;
-    let ed_vk = load_ed25519_verifying_key(ed25519_pubkey_path)?;
-    let digest = sha256_file(file)?;
+    expected_sha256: Option<String>,
+    expected_sha512: Option<String>,
+}
 
-    if let Some(expected) = expected_sha256 {
+fn cmd_verify_payload(args: VerifyPayloadArgs) -> Result<()> {
+    let rsa_pk = load_rsa_public_key(&args.rsa_pubkey)?;
+    let ed_vk = load_ed25519_verifying_key(&args.ed25519_pubkey)?;
+    let pqc_pk = load_mldsa87_public_key(&args.mldsa87_pubkey)?;
+    let digest = sha256_file(&args.file)?;
+
+    if let Some(expected) = args.expected_sha256 {
         let normalized = expected.trim();
         let matches =
             normalized.eq_ignore_ascii_case(&digest.sha256_hex) || normalized == digest.sha256_b64;
@@ -502,16 +594,32 @@ fn cmd_verify_payload(
         }
     }
 
-    let eff_meta_size = metadata_size.unwrap_or(digest.size);
-    let meta_digest = sha256_prefix(file, eff_meta_size)?;
-    verify_rsa_sha256_digest_b64(&rsa_pk, &meta_digest, metadata_sig)?;
-    verify_payload_ed25519(&ed_vk, &digest, payload_sig)?;
+    if let Some(expected512) = args.expected_sha512 {
+        let normalized = expected512.trim();
+        let matches =
+            normalized.eq_ignore_ascii_case(&digest.sha512_hex) || normalized == digest.sha512_b64;
+        if !matches {
+            bail!(
+                "SHA-512 mismatch: expected '{}', got hex '{}' (b64 '{}')",
+                normalized,
+                digest.sha512_hex,
+                digest.sha512_b64
+            );
+        }
+    }
+
+    let eff_meta_size = args.metadata_size.unwrap_or(digest.size);
+    let meta_digest = sha256_prefix(&args.file, eff_meta_size)?;
+    verify_rsa_sha256_digest_b64(&rsa_pk, &meta_digest, &args.metadata_sig)?;
+    verify_payload_ed25519(&ed_vk, &digest, &args.payload_sig)?;
+    verify_payload_mldsa87(&pqc_pk, &digest, &args.mldsa87_sig)?;
 
     println!(
-        "Payload OK: file={} size={} sha256={} metadata_rsa=valid payload_ed25519=valid",
-        file.display(),
+        "Payload OK: file={} size={} sha256={} sha512={} metadata_rsa=valid payload_ed25519=valid payload_mldsa87=valid",
+        args.file.display(),
         digest.size,
-        digest.sha256_hex
+        digest.sha256_hex,
+        digest.sha512_hex
     );
     Ok(())
 }
@@ -522,10 +630,12 @@ fn cmd_inspect(catalog_path: &Path) -> Result<()> {
     let catalog: Catalog = serde_json::from_str(&envelope.catalog_json)?;
 
     println!("Catalog: {}", catalog_path.display());
+    println!("  Schema:       v{}", catalog.schema_version);
     println!("  App ID:       {}", catalog.app_id);
     println!("  Board:        {}", catalog.board);
     println!("  Epoch:        {}", catalog.epoch);
-    println!("  Key ID:       {}", envelope.key_id);
+    println!("  Key ID:       {} (Ed25519)", envelope.key_id);
+    println!("  PQC Key ID:   {} (ML-DSA-87)", envelope.pqc_key_id);
     println!("  Generated At: {}", catalog.generated_at.to_rfc3339());
     println!("  Expires At:   {}", catalog.expires_at.to_rfc3339());
     println!("  Channels:");
