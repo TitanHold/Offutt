@@ -138,7 +138,7 @@ fn build_fixture(expired: bool) -> TestFixture {
     };
     let storage = StorageBackend::LocalFs {
         root_dir: payloads_dir,
-        public_base_url: "https://offutt.titaniumos.org".into(),
+        public_base_url: "https://offutt.ca".into(),
     };
     let app_state = AppState::new(loaded, storage, ed_vk, true, 64 * 1024);
 
@@ -219,7 +219,7 @@ async fn omaha_serves_delta_full_noupdate_and_security_headers() {
     assert!(body.contains("status=\"ok\""));
     assert!(body.contains("IsDeltaPayload=\"true\""));
     assert!(body.contains("titaniumos-2026.12.04.0-to-2026.12.05.0-delta.bin"));
-    assert!(body.contains("https://offutt.titaniumos.org/payloads/"));
+    assert!(body.contains("https://offutt.ca/payloads/"));
 
     // 2. Full update fallback (no delta_okay)
     let full_req_xml = delta_req_xml.replace("delta_okay=\"true\"", "delta_okay=\"false\"");

@@ -75,7 +75,7 @@ fn default_bind_addr() -> String {
 }
 
 fn default_public_base_url() -> String {
-    "https://offutt.titaniumos.org".to_string()
+    "https://offutt.ca".to_string()
 }
 
 fn default_max_omaha_body_bytes() -> usize {

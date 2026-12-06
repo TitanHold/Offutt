@@ -595,7 +595,7 @@ mod tests {
         let cat = sample_catalog();
         let storage = StorageBackend::LocalFs {
             root_dir: PathBuf::from("/tmp"),
-            public_base_url: "https://offutt.titaniumos.org".into(),
+            public_base_url: "https://offutt.ca".into(),
         };
         let now = Utc::now();
 

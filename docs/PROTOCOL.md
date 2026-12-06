@@ -8,7 +8,7 @@ Offutt implements an Omaha v3-compatible HTTPS update endpoint alongside a TUF-i
 | :--- | :--- |
 | Board | `amd64-titanium` |
 | Omaha App ID | `{717A4105-A3D6-46E2-9E41-717A41050001}` |
-| Update Endpoint | `https://offutt.titaniumos.org/service/update2` |
+| Update Endpoint | `https://offutt.ca/service/update2` |
 | Channels / Tracks | `stable` (`stable-channel`), `beta` (`beta-channel`), `alpha` (`alpha-channel`), `canary` (`canary-channel`) |
 | Release Versioning | `YYYY.MM.DD.RR` (also parses 3-part `MAJOR.MINOR.PATCH`) |
 | Device Payload Key | `/usr/share/update_engine/update-payload-key.pub.pem` (RSA-4096 SPKI) |
@@ -52,7 +52,7 @@ When an update is available:
   <app appid="{717A4105-A3D6-46E2-9E41-717A41050001}" status="ok">
     <updatecheck status="ok">
       <urls>
-        <url codebase="https://offutt.titaniumos.org/payloads/"/>
+        <url codebase="https://offutt.ca/payloads/"/>
       </urls>
       <manifest version="2026.12.05.0">
         <packages>

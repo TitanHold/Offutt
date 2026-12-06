@@ -86,10 +86,10 @@ s3_bucket = "titaniumos-updates"
 s3_region = "auto"
 s3_key_prefix = "amd64-titanium"
 # Option A: public CDN domain for direct Omaha codebase URLs
-s3_public_base_url = "https://dl.titaniumos.org"
+s3_public_base_url = "https://dl.offutt.ca"
 # Option B: omit s3_public_base_url and set OFFUTT_S3_ACCESS_KEY_ID / OFFUTT_S3_SECRET_ACCESS_KEY
 # to issue short-lived AWS SigV4 presigned 302 redirects from /payloads/{filename}.
 s3_presign_ttl_secs = 900
 ```
 
-Put TLS termination (Nginx, Caddy, or Cloudflare Tunnel) in front of `127.0.0.1:8080` and bind `https://offutt.titaniumos.org`.
+Put TLS termination (Nginx, Caddy, or Cloudflare Tunnel) in front of `127.0.0.1:8080` and bind `https://offutt.ca`.
