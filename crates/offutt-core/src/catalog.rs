@@ -1,0 +1,285 @@
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, Utc};
+use ed25519_dalek::{SigningKey, VerifyingKey};
+use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
+
+use crate::crypto::{ed25519_key_id, sign_ed25519_b64, verify_ed25519_b64};
+use crate::error::{OffuttError, Result};
+use crate::version::ReleaseVersion;
+
+pub const CATALOG_SCHEMA_VERSION: u32 = 1;
+pub const DEFAULT_APP_ID: &str = "{717A4105-A3D6-46E2-9E41-717A41050001}";
+pub const DEFAULT_BOARD: &str = "amd64-titanium";
+pub const CANONICAL_CHANNELS: [&str; 4] = ["stable", "beta", "alpha", "canary"];
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Catalog {
+    pub schema_version: u32,
+    pub epoch: u64,
+    pub generated_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub app_id: String,
+    pub board: String,
+    pub rsa_public_key_pem: String,
+    pub channels: BTreeMap<String, ChannelState>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChannelState {
+    pub name: String,
+    pub latest_version: Option<String>,
+    pub min_allowed_version: Option<String>,
+    pub releases: BTreeMap<String, ReleaseEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReleaseEntry {
+    pub version: String,
+    pub published_at: DateTime<Utc>,
+    pub rollout_percentage: u8,
+    pub max_days_to_scatter: u32,
+    pub deadline: Option<String>,
+    pub full_payload: PayloadArtifact,
+    pub delta_payloads: BTreeMap<String, PayloadArtifact>,
+    pub release_notes_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PayloadArtifact {
+    pub filename: String,
+    pub size: u64,
+    pub sha256_b64: String,
+    pub sha256_hex: String,
+    pub metadata_size: u64,
+    pub metadata_signature_rsa: String,
+    pub payload_signature_ed25519: String,
+    pub is_delta: bool,
+    pub source_version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SignedCatalogEnvelope {
+    pub catalog_json: String,
+    pub signature_ed25519: String,
+    pub key_id: String,
+}
+
+pub fn normalize_channel_name(track: &str) -> String {
+    let lower = track.trim().to_ascii_lowercase();
+    lower.strip_suffix("-channel").unwrap_or(&lower).to_string()
+}
+
+impl Catalog {
+    pub fn empty(
+        app_id: String,
+        board: String,
+        rsa_public_key_pem: String,
+        now: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+    ) -> Self {
+        let mut channels = BTreeMap::new();
+        for name in CANONICAL_CHANNELS {
+            channels.insert(
+                name.to_string(),
+                ChannelState {
+                    name: name.to_string(),
+                    latest_version: None,
+                    min_allowed_version: None,
+                    releases: BTreeMap::new(),
+                },
+            );
+        }
+        Self {
+            schema_version: CATALOG_SCHEMA_VERSION,
+            epoch: 1,
+            generated_at: now,
+            expires_at,
+            app_id,
+            board,
+            rsa_public_key_pem,
+            channels,
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.schema_version != CATALOG_SCHEMA_VERSION {
+            return Err(OffuttError::InvalidCatalog(format!(
+                "unsupported catalog schema_version {} (expected {})",
+                self.schema_version, CATALOG_SCHEMA_VERSION
+            )));
+        }
+        if self.app_id.trim().is_empty() {
+            return Err(OffuttError::InvalidCatalog("app_id cannot be empty".into()));
+        }
+        if self.board.trim().is_empty() {
+            return Err(OffuttError::InvalidCatalog("board cannot be empty".into()));
+        }
+        if self.expires_at <= self.generated_at {
+            return Err(OffuttError::InvalidCatalog(
+                "expires_at must be strictly after generated_at".into(),
+            ));
+        }
+
+        for (channel_key, channel) in &self.channels {
+            if let Some(ref latest) = channel.latest_version {
+                ReleaseVersion::parse(latest)?;
+                if !channel.releases.contains_key(latest) {
+                    return Err(OffuttError::InvalidCatalog(format!(
+                        "channel '{channel_key}' latest_version '{latest}' missing from releases"
+                    )));
+                }
+            }
+            if let Some(ref min_ver) = channel.min_allowed_version {
+                let min_parsed = ReleaseVersion::parse(min_ver)?;
+                if let Some(ref latest) = channel.latest_version {
+                    let latest_parsed = ReleaseVersion::parse(latest)?;
+                    if latest_parsed < min_parsed {
+                        return Err(OffuttError::InvalidCatalog(format!(
+                            "channel '{channel_key}' latest_version '{latest}' is below min_allowed_version '{min_ver}'"
+                        )));
+                    }
+                }
+            }
+            for (ver_key, entry) in &channel.releases {
+                ReleaseVersion::parse(ver_key)?;
+                if ver_key != &entry.version {
+                    return Err(OffuttError::InvalidCatalog(format!(
+                        "release key '{ver_key}' mismatches entry.version '{}'",
+                        entry.version
+                    )));
+                }
+                if entry.rollout_percentage > 100 {
+                    return Err(OffuttError::InvalidCatalog(format!(
+                        "rollout_percentage {} out of range 0..=100",
+                        entry.rollout_percentage
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn sign_catalog(catalog: &Catalog, signing_key: &SigningKey) -> Result<SignedCatalogEnvelope> {
+    catalog.validate()?;
+    let catalog_json = serde_json::to_string_pretty(catalog)?;
+    let signature_ed25519 = sign_ed25519_b64(signing_key, catalog_json.as_bytes());
+    let key_id = ed25519_key_id(&signing_key.verifying_key());
+    Ok(SignedCatalogEnvelope {
+        catalog_json,
+        signature_ed25519,
+        key_id,
+    })
+}
+
+pub fn verify_and_decode(
+    envelope: &SignedCatalogEnvelope,
+    verifying_key: &VerifyingKey,
+    now: DateTime<Utc>,
+) -> Result<Catalog> {
+    verify_and_decode_with_options(envelope, verifying_key, now, false)
+}
+
+pub fn verify_and_decode_with_options(
+    envelope: &SignedCatalogEnvelope,
+    verifying_key: &VerifyingKey,
+    now: DateTime<Utc>,
+    allow_expired: bool,
+) -> Result<Catalog> {
+    let expected_key_id = ed25519_key_id(verifying_key);
+    let key_matches: bool = envelope
+        .key_id
+        .as_bytes()
+        .ct_eq(expected_key_id.as_bytes())
+        .into();
+    if !key_matches {
+        return Err(OffuttError::InvalidSignature(format!(
+            "catalog key_id '{}' does not match verifying key '{}'",
+            envelope.key_id, expected_key_id
+        )));
+    }
+
+    verify_ed25519_b64(
+        verifying_key,
+        envelope.catalog_json.as_bytes(),
+        &envelope.signature_ed25519,
+    )?;
+
+    let catalog: Catalog = serde_json::from_str(&envelope.catalog_json)?;
+    catalog.validate()?;
+
+    if !allow_expired && now > catalog.expires_at {
+        return Err(OffuttError::CatalogExpired {
+            expires_at: catalog.expires_at.to_rfc3339(),
+            now: now.to_rfc3339(),
+        });
+    }
+
+    Ok(catalog)
+}
+
+pub fn validate_epoch_monotonic(current_epoch: u64, candidate_epoch: u64) -> Result<()> {
+    if candidate_epoch < current_epoch {
+        return Err(OffuttError::EpochRegression {
+            current: current_epoch,
+            candidate: candidate_epoch,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::generate_ed25519_keypair;
+    use chrono::Duration;
+
+    #[test]
+    fn normalizes_channel_tracks() {
+        assert_eq!(normalize_channel_name("stable-channel"), "stable");
+        assert_eq!(normalize_channel_name("BETA-CHANNEL"), "beta");
+        assert_eq!(normalize_channel_name("canary"), "canary");
+    }
+
+    #[test]
+    fn signs_verifies_and_enforces_expiry_and_tampering() {
+        let (sk, vk) = generate_ed25519_keypair();
+        let now = Utc::now();
+        let cat = Catalog::empty(
+            DEFAULT_APP_ID.to_string(),
+            DEFAULT_BOARD.to_string(),
+            "PUBLIC_KEY_PLACEHOLDER".to_string(),
+            now,
+            now + Duration::hours(24),
+        );
+
+        let env = sign_catalog(&cat, &sk).unwrap();
+        let decoded = verify_and_decode(&env, &vk, now + Duration::hours(1)).unwrap();
+        assert_eq!(decoded.epoch, 1);
+
+        // Tamper detection
+        let mut tampered = env.clone();
+        tampered.catalog_json = tampered
+            .catalog_json
+            .replace("\"epoch\": 1", "\"epoch\": 99");
+        assert!(verify_and_decode(&tampered, &vk, now).is_err());
+
+        // Anti-freeze expiration enforcement
+        let after_expiry = now + Duration::hours(25);
+        assert!(matches!(
+            verify_and_decode(&env, &vk, after_expiry),
+            Err(OffuttError::CatalogExpired { .. })
+        ));
+        assert!(verify_and_decode_with_options(&env, &vk, after_expiry, true).is_ok());
+
+        // Monotonic epoch check
+        assert!(validate_epoch_monotonic(5, 5).is_ok());
+        assert!(validate_epoch_monotonic(5, 6).is_ok());
+        assert!(matches!(
+            validate_epoch_monotonic(5, 4),
+            Err(OffuttError::EpochRegression { .. })
+        ));
+    }
+}

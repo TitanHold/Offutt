@@ -1,0 +1,420 @@
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::PathBuf;
+
+use axum::body::Body;
+use axum::http::{header, Request, StatusCode};
+use chrono::{Duration, Utc};
+use http_body_util::BodyExt;
+use offutt_core::catalog::{
+    sign_catalog, Catalog, ChannelState, PayloadArtifact, ReleaseEntry, SignedCatalogEnvelope,
+    DEFAULT_APP_ID, DEFAULT_BOARD,
+};
+use offutt_core::crypto::{
+    generate_ed25519_keypair, generate_rsa_keypair, sha256_file, sha256_prefix,
+    sign_payload_ed25519, sign_rsa_sha256_digest_b64,
+};
+use offutt_core::StorageBackend;
+use offutt_server::state::LoadedCatalog;
+use offutt_server::{build_router, AppState};
+use rsa::pkcs8::{EncodePublicKey, LineEnding};
+use tower::ServiceExt;
+
+struct TestFixture {
+    temp_dir: PathBuf,
+    app_state: AppState,
+}
+
+impl Drop for TestFixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.temp_dir);
+    }
+}
+
+fn build_fixture(expired: bool) -> TestFixture {
+    let uniq = format!(
+        "offutt-int-test-{}-{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    );
+    let temp_dir = std::env::temp_dir().join(uniq);
+    let payloads_dir = temp_dir.join("payloads");
+    fs::create_dir_all(&payloads_dir).unwrap();
+
+    let (ed_sk, ed_vk) = generate_ed25519_keypair();
+    let (rsa_sk, rsa_pk) = generate_rsa_keypair(2048).unwrap();
+    let rsa_pub_pem = rsa_pk.to_public_key_pem(LineEnding::LF).unwrap();
+
+    let full_name = "titaniumos-2026.12.05.0-full.bin";
+    let full_path = payloads_dir.join(full_name);
+    let full_bytes = b"CrAU\x00\x02\x00\x00TITANIUMOS_FULL_PAYLOAD_TEST_BYTES_0123456789ABCDEF";
+    {
+        let mut f = File::create(&full_path).unwrap();
+        f.write_all(full_bytes).unwrap();
+    }
+    let full_digest = sha256_file(&full_path).unwrap();
+    let full_meta_digest = sha256_prefix(&full_path, 16).unwrap();
+    let full_artifact = PayloadArtifact {
+        filename: full_name.into(),
+        size: full_digest.size,
+        sha256_b64: full_digest.sha256_b64.clone(),
+        sha256_hex: full_digest.sha256_hex.clone(),
+        metadata_size: 16,
+        metadata_signature_rsa: sign_rsa_sha256_digest_b64(&rsa_sk, &full_meta_digest).unwrap(),
+        payload_signature_ed25519: sign_payload_ed25519(&ed_sk, &full_digest),
+        is_delta: false,
+        source_version: None,
+    };
+
+    let delta_name = "titaniumos-2026.12.04.0-to-2026.12.05.0-delta.bin";
+    let delta_path = payloads_dir.join(delta_name);
+    let delta_bytes = b"CrAU\x00\x02\x00\x00TITANIUMOS_DELTA_BYTES";
+    {
+        let mut f = File::create(&delta_path).unwrap();
+        f.write_all(delta_bytes).unwrap();
+    }
+    let delta_digest = sha256_file(&delta_path).unwrap();
+    let delta_meta_digest = sha256_prefix(&delta_path, 12).unwrap();
+    let delta_artifact = PayloadArtifact {
+        filename: delta_name.into(),
+        size: delta_digest.size,
+        sha256_b64: delta_digest.sha256_b64.clone(),
+        sha256_hex: delta_digest.sha256_hex.clone(),
+        metadata_size: 12,
+        metadata_signature_rsa: sign_rsa_sha256_digest_b64(&rsa_sk, &delta_meta_digest).unwrap(),
+        payload_signature_ed25519: sign_payload_ed25519(&ed_sk, &delta_digest),
+        is_delta: true,
+        source_version: Some("2026.12.04.0".into()),
+    };
+
+    let now = Utc::now();
+    let (generated_at, expires_at) = if expired {
+        (now - Duration::hours(48), now - Duration::hours(1))
+    } else {
+        (now - Duration::hours(1), now + Duration::hours(48))
+    };
+
+    let mut catalog = Catalog::empty(
+        DEFAULT_APP_ID.into(),
+        DEFAULT_BOARD.into(),
+        rsa_pub_pem,
+        generated_at,
+        expires_at,
+    );
+    catalog.epoch = 4;
+
+    let mut deltas = BTreeMap::new();
+    deltas.insert("2026.12.04.0".into(), delta_artifact);
+    let mut releases = BTreeMap::new();
+    releases.insert(
+        "2026.12.05.0".into(),
+        ReleaseEntry {
+            version: "2026.12.05.0".into(),
+            published_at: generated_at,
+            rollout_percentage: 100,
+            max_days_to_scatter: 7,
+            deadline: None,
+            full_payload: full_artifact,
+            delta_payloads: deltas,
+            release_notes_url: Some("https://titaniumos.org/offutt".into()),
+        },
+    );
+    catalog.channels.insert(
+        "stable".into(),
+        ChannelState {
+            name: "stable".into(),
+            latest_version: Some("2026.12.05.0".into()),
+            min_allowed_version: Some("2026.12.01.0".into()),
+            releases,
+        },
+    );
+
+    let envelope: SignedCatalogEnvelope = sign_catalog(&catalog, &ed_sk).unwrap();
+    let loaded = LoadedCatalog {
+        envelope,
+        catalog,
+        loaded_at: now,
+    };
+    let storage = StorageBackend::LocalFs {
+        root_dir: payloads_dir,
+        public_base_url: "https://offutt.titaniumos.org".into(),
+    };
+    let app_state = AppState::new(loaded, storage, ed_vk, true, 64 * 1024);
+
+    TestFixture {
+        temp_dir,
+        app_state,
+    }
+}
+
+#[tokio::test]
+async fn omaha_serves_delta_full_noupdate_and_security_headers() {
+    let fixture = build_fixture(false);
+    let app = build_router(fixture.app_state.clone());
+
+    // 1. Delta request
+    let delta_req_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<request protocol="3.0" updater="ChromeOSUpdateEngine">
+  <os version="Indy" platform="ChromeOS"/>
+  <app appid="{717A4105-A3D6-46E2-9E41-717A41050001}" version="2026.12.04.0" track="stable-channel" board="amd64-titanium" delta_okay="true">
+    <updatecheck/>
+  </app>
+</request>"#;
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/service/update2")
+                .body(Body::from(delta_req_xml))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("x-content-type-options")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "nosniff"
+    );
+    assert_eq!(
+        resp.headers()
+            .get("x-frame-options")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "DENY"
+    );
+    assert_eq!(
+        resp.headers()
+            .get("referrer-policy")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "no-referrer"
+    );
+    assert_eq!(
+        resp.headers()
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "default-src 'none'"
+    );
+    let body = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("status=\"ok\""));
+    assert!(body.contains("IsDeltaPayload=\"true\""));
+    assert!(body.contains("titaniumos-2026.12.04.0-to-2026.12.05.0-delta.bin"));
+    assert!(body.contains("https://offutt.titaniumos.org/payloads/"));
+
+    // 2. Full update fallback (no delta_okay)
+    let full_req_xml = delta_req_xml.replace("delta_okay=\"true\"", "delta_okay=\"false\"");
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/service/update2")
+                .body(Body::from(full_req_xml))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("IsDeltaPayload=\"false\""));
+    assert!(body.contains("titaniumos-2026.12.05.0-full.bin"));
+
+    // 3. Up-to-date -> noupdate
+    let current_req_xml = delta_req_xml.replace("2026.12.04.0", "2026.12.05.0");
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/service/update2")
+                .body(Body::from(current_req_xml))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("status=\"noupdate\""));
+
+    // 4. Unknown appid
+    let unknown_req_xml =
+        delta_req_xml.replace(DEFAULT_APP_ID, "{DEADBEEF-0000-0000-0000-000000000000}");
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/service/update2")
+                .body(Body::from(unknown_req_xml))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("error-unknownApplication"));
+}
+
+#[tokio::test]
+async fn expired_catalog_returns_503() {
+    let fixture = build_fixture(true);
+    let app = build_router(fixture.app_state.clone());
+
+    let req_xml = r#"<request protocol="3.0"><app appid="{717A4105-A3D6-46E2-9E41-717A41050001}" version="2026.12.04.0"><updatecheck/></app></request>"#;
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/service/update2")
+                .body(Body::from(req_xml))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let health_resp = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/healthz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn payload_range_serving_json_apis_and_traversal_blocking() {
+    let fixture = build_fixture(false);
+    let app = build_router(fixture.app_state.clone());
+
+    // Range request on payload
+    let range_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/payloads/titaniumos-2026.12.05.0-full.bin")
+                .header(header::RANGE, "bytes=0-7")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(range_resp.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        range_resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "public, max-age=31536000, immutable"
+    );
+    assert!(range_resp.headers().get(header::ETAG).is_some());
+    let slice = range_resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(slice.as_ref(), b"CrAU\x00\x02\x00\x00");
+
+    // Traversal / unsafe filename
+    let bad_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/payloads/..passwd")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+    // Uncataloged filename
+    let missing_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/payloads/nonexistent.bin")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+
+    // Channel APIs + catalog.json
+    let ch_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/channels/stable-channel/latest")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ch_resp.status(), StatusCode::OK);
+    let ch_json: serde_json::Value =
+        serde_json::from_slice(&ch_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(ch_json["epoch"], 4);
+    assert_eq!(ch_json["release"]["version"], "2026.12.05.0");
+
+    let raw_cat = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/catalog.json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(raw_cat.status(), StatusCode::OK);
+}

@@ -1,0 +1,296 @@
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Utc};
+use hmac::{Hmac, Mac};
+use sha2::{Digest, Sha256};
+
+use crate::error::{OffuttError, Result};
+
+type HmacSha256 = Hmac<Sha256>;
+
+#[derive(Debug, Clone)]
+pub enum StorageBackend {
+    LocalFs {
+        root_dir: PathBuf,
+        public_base_url: String,
+    },
+    S3R2 {
+        endpoint: String,
+        bucket: String,
+        region: String,
+        public_base_url: Option<String>,
+        access_key_id: Option<String>,
+        secret_access_key: Option<String>,
+        key_prefix: String,
+        presign_ttl_secs: u64,
+        server_base_url: String,
+    },
+}
+
+pub fn validate_payload_filename(name: &str) -> Result<()> {
+    if name.is_empty() || name.len() > 200 {
+        return Err(OffuttError::InvalidFilename(
+            "filename must be 1..=200 characters".into(),
+        ));
+    }
+    if name.starts_with('.') || name.contains("..") || name.contains('/') || name.contains('\\') {
+        return Err(OffuttError::InvalidFilename(format!(
+            "unsafe path sequence in filename '{name}'"
+        )));
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+    {
+        return Err(OffuttError::InvalidFilename(format!(
+            "unsupported character in filename '{name}'"
+        )));
+    }
+    Ok(())
+}
+
+impl StorageBackend {
+    pub fn codebase_url(&self) -> String {
+        match self {
+            StorageBackend::LocalFs {
+                public_base_url, ..
+            } => {
+                format!("{}/payloads/", public_base_url.trim_end_matches('/'))
+            }
+            StorageBackend::S3R2 {
+                public_base_url,
+                key_prefix,
+                server_base_url,
+                ..
+            } => match public_base_url {
+                Some(cdn) => {
+                    let base = cdn.trim_end_matches('/');
+                    let prefix = key_prefix.trim_matches('/');
+                    if prefix.is_empty() {
+                        format!("{base}/")
+                    } else {
+                        format!("{base}/{prefix}/")
+                    }
+                }
+                None => format!("{}/payloads/", server_base_url.trim_end_matches('/')),
+            },
+        }
+    }
+
+    pub fn resolve_local_file(&self, filename: &str) -> Result<PathBuf> {
+        validate_payload_filename(filename)?;
+        let StorageBackend::LocalFs { root_dir, .. } = self else {
+            return Err(OffuttError::Storage(
+                "local file resolution requested for non-LocalFs backend".into(),
+            ));
+        };
+        let canonical_root = root_dir.canonicalize().map_err(|e| {
+            OffuttError::Storage(format!(
+                "storage root '{}' not accessible: {e}",
+                root_dir.display()
+            ))
+        })?;
+        let candidate = canonical_root.join(filename);
+        let canonical_file = candidate.canonicalize().map_err(|_| {
+            OffuttError::Storage(format!("payload '{filename}' not found in storage"))
+        })?;
+        if !canonical_file.starts_with(&canonical_root) {
+            return Err(OffuttError::InvalidFilename(
+                "resolved path escaped storage root".into(),
+            ));
+        }
+        Ok(canonical_file)
+    }
+
+    pub fn resolve_s3_redirect_url(&self, filename: &str, now: DateTime<Utc>) -> Result<String> {
+        validate_payload_filename(filename)?;
+        let StorageBackend::S3R2 {
+            endpoint,
+            bucket,
+            region,
+            public_base_url,
+            access_key_id,
+            secret_access_key,
+            key_prefix,
+            presign_ttl_secs,
+            ..
+        } = self
+        else {
+            return Err(OffuttError::Storage(
+                "S3/R2 redirect requested for non-S3R2 backend".into(),
+            ));
+        };
+
+        let prefix = key_prefix.trim_matches('/');
+        let object_key = if prefix.is_empty() {
+            filename.to_string()
+        } else {
+            format!("{prefix}/{filename}")
+        };
+
+        if let Some(cdn) = public_base_url {
+            return Ok(format!("{}/{}", cdn.trim_end_matches('/'), object_key));
+        }
+
+        let access_key = access_key_id.as_deref().ok_or_else(|| {
+            OffuttError::Storage("missing access_key_id for private S3/R2 presigning".into())
+        })?;
+        let secret_key = secret_access_key.as_deref().ok_or_else(|| {
+            OffuttError::Storage("missing secret_access_key for private S3/R2 presigning".into())
+        })?;
+
+        presign_s3_get_url(
+            endpoint,
+            bucket,
+            region,
+            &object_key,
+            access_key,
+            secret_key,
+            *presign_ttl_secs,
+            now,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn presign_s3_get_url(
+    endpoint: &str,
+    bucket: &str,
+    region: &str,
+    object_key: &str,
+    access_key_id: &str,
+    secret_access_key: &str,
+    expires_secs: u64,
+    now: DateTime<Utc>,
+) -> Result<String> {
+    let clean_endpoint = endpoint.trim_end_matches('/');
+    let (scheme, host_and_port) = clean_endpoint
+        .split_once("://")
+        .ok_or_else(|| OffuttError::Storage(format!("invalid S3/R2 endpoint URL '{endpoint}'")))?;
+    let host = host_and_port.split('/').next().unwrap_or(host_and_port);
+    if host.is_empty() {
+        return Err(OffuttError::Storage("empty host in S3/R2 endpoint".into()));
+    }
+    if expires_secs == 0 || expires_secs > 604_800 {
+        return Err(OffuttError::Storage(
+            "presign_ttl_secs must be between 1 and 604800".into(),
+        ));
+    }
+
+    let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
+    let date_stamp = now.format("%Y%m%d").to_string();
+    let credential_scope = format!("{date_stamp}/{region}/s3/aws4_request");
+    let credential = format!("{access_key_id}/{credential_scope}");
+
+    let encoded_key = object_key
+        .split('/')
+        .map(uri_encode)
+        .collect::<Vec<_>>()
+        .join("/");
+    let canonical_uri = format!("/{}/{encoded_key}", uri_encode(bucket));
+
+    let query_params = [
+        ("X-Amz-Algorithm", "AWS4-HMAC-SHA256".to_string()),
+        ("X-Amz-Credential", uri_encode(&credential)),
+        ("X-Amz-Date", amz_date.clone()),
+        ("X-Amz-Expires", expires_secs.to_string()),
+        ("X-Amz-SignedHeaders", "host".to_string()),
+    ];
+    let canonical_query = query_params
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&");
+
+    let canonical_headers = format!("host:{host}\n");
+    let signed_headers = "host";
+    let canonical_request = format!(
+        "GET\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\nUNSIGNED-PAYLOAD"
+    );
+
+    let canonical_hash = hex::encode(Sha256::digest(canonical_request.as_bytes()));
+    let string_to_sign =
+        format!("AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{canonical_hash}");
+
+    let k_date = hmac_sha256(
+        format!("AWS4{secret_access_key}").as_bytes(),
+        date_stamp.as_bytes(),
+    )?;
+    let k_region = hmac_sha256(&k_date, region.as_bytes())?;
+    let k_service = hmac_sha256(&k_region, b"s3")?;
+    let k_signing = hmac_sha256(&k_service, b"aws4_request")?;
+    let signature = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes())?);
+
+    Ok(format!(
+        "{scheme}://{host}{canonical_uri}?{canonical_query}&X-Amz-Signature={signature}"
+    ))
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> Result<Vec<u8>> {
+    let mut mac = HmacSha256::new_from_slice(key)
+        .map_err(|e| OffuttError::Crypto(format!("HMAC key error: {e}")))?;
+    mac.update(data);
+    Ok(mac.finalize().into_bytes().to_vec())
+}
+
+fn uri_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push_str(&format!("{byte:02X}"));
+        }
+    }
+    out
+}
+
+pub fn ensure_local_root(root_dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(root_dir)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    #[test]
+    fn validates_filenames_and_blocks_traversal() {
+        assert!(validate_payload_filename("titaniumos-2026.12.05.0-full.bin").is_ok());
+        assert!(validate_payload_filename("../etc/passwd").is_err());
+        assert!(validate_payload_filename("foo/bar.bin").is_err());
+        assert!(validate_payload_filename("foo\\bar.bin").is_err());
+        assert!(validate_payload_filename(".hidden").is_err());
+        assert!(validate_payload_filename("bad space.bin").is_err());
+    }
+
+    #[test]
+    fn presigns_aws_sigv4_get_url() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 5, 12, 0, 0).unwrap();
+        let url = presign_s3_get_url(
+            "https://example-account.r2.cloudflarestorage.com",
+            "titaniumos-updates",
+            "auto",
+            "stable/titaniumos-2026.12.05.0-full.bin",
+            "AKIAEXAMPLE",
+            "secretkeyexample",
+            900,
+            now,
+        )
+        .unwrap();
+
+        assert!(url.starts_with(
+            "https://example-account.r2.cloudflarestorage.com/titaniumos-updates/stable/titaniumos-2026.12.05.0-full.bin?"
+        ));
+        assert!(url.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"));
+        assert!(url.contains("X-Amz-Credential=AKIAEXAMPLE%2F20261205%2Fauto%2Fs3%2Faws4_request"));
+        assert!(url.contains("X-Amz-Date=20261205T120000Z"));
+        assert!(url.contains("X-Amz-Expires=900"));
+        assert!(url.contains("X-Amz-SignedHeaders=host"));
+        let sig = url.split("X-Amz-Signature=").nth(1).unwrap();
+        assert_eq!(sig.len(), 64);
+        assert!(sig.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+}

@@ -1,0 +1,8 @@
+/target/
+**/*.rs.bk
+*.pem
+*.key
+*.pub
+!config/offutt.example.toml
+.DS_Store
+tmp/

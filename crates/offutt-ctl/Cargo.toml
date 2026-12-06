@@ -1,0 +1,18 @@
+[package]
+name = "offutt-ctl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Air-gapped signing, catalog management, and release publishing CLI for Offutt"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+ed25519-dalek.workspace = true
+offutt-core = { path = "../offutt-core" }
+rsa.workspace = true
+serde.workspace = true
+serde_json.workspace = true

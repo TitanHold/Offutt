@@ -1,0 +1,615 @@
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use chrono::{Duration, Utc};
+use clap::{Parser, Subcommand};
+use offutt_core::catalog::{
+    normalize_channel_name, sign_catalog, verify_and_decode_with_options, Catalog, ChannelState,
+    PayloadArtifact, ReleaseEntry, SignedCatalogEnvelope, DEFAULT_APP_ID, DEFAULT_BOARD,
+};
+use offutt_core::crypto::{
+    generate_ed25519_keypair, generate_rsa_keypair, load_ed25519_signing_key,
+    load_ed25519_verifying_key, load_rsa_private_key, load_rsa_public_key, save_ed25519_keys,
+    save_rsa_keys, sha256_file, sha256_prefix, sign_payload_ed25519, sign_rsa_sha256_digest_b64,
+    verify_payload_ed25519, verify_rsa_sha256_digest_b64,
+};
+use offutt_core::{validate_payload_filename, ReleaseVersion};
+use rsa::pkcs8::{EncodePublicKey, LineEnding};
+use serde::Serialize;
+
+#[derive(Parser)]
+#[command(
+    name = "offutt-ctl",
+    version,
+    about = "Cryptographic release signing and catalog CLI for Offutt / TitaniumOS"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Generate Ed25519 catalog keys and RSA payload signing keys.
+    Keygen {
+        #[arg(long)]
+        out_dir: PathBuf,
+        #[arg(long, default_value_t = 4096)]
+        rsa_bits: usize,
+    },
+
+    /// Initialize an empty signed release catalog (epoch 1).
+    InitCatalog {
+        #[arg(long, default_value = DEFAULT_APP_ID)]
+        app_id: String,
+        #[arg(long, default_value = DEFAULT_BOARD)]
+        board: String,
+        #[arg(long)]
+        ed25519_key: PathBuf,
+        #[arg(long)]
+        rsa_pubkey: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 168)]
+        ttl_hours: i64,
+    },
+
+    /// Sign a single ChromiumOS update payload and emit JSON metadata.
+    SignPayload {
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        rsa_key: PathBuf,
+        #[arg(long)]
+        ed25519_key: PathBuf,
+        #[arg(long)]
+        metadata_size: Option<u64>,
+    },
+
+    /// Sign and publish a full or delta payload into a signed catalog.
+    Publish {
+        #[arg(long)]
+        catalog: PathBuf,
+        #[arg(long)]
+        channel: String,
+        #[arg(long)]
+        version: String,
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        rsa_key: PathBuf,
+        #[arg(long)]
+        ed25519_key: PathBuf,
+        #[arg(long)]
+        delta_from: Option<String>,
+        #[arg(long)]
+        min_version: Option<String>,
+        #[arg(long, default_value_t = 100)]
+        rollout_pct: u8,
+        #[arg(long, default_value_t = 7)]
+        max_days_to_scatter: u32,
+        #[arg(long)]
+        metadata_size: Option<u64>,
+        #[arg(long)]
+        storage_dir: Option<PathBuf>,
+        #[arg(long, default_value_t = 168)]
+        ttl_hours: i64,
+        #[arg(long)]
+        deadline: Option<String>,
+        #[arg(long)]
+        release_notes_url: Option<String>,
+    },
+
+    /// Verify a signed catalog envelope against an Ed25519 public key.
+    VerifyCatalog {
+        #[arg(long)]
+        catalog: PathBuf,
+        #[arg(long)]
+        pubkey: PathBuf,
+        #[arg(long)]
+        allow_expired: bool,
+    },
+
+    /// Verify a payload file against RSA metadata signature, Ed25519 signature, and optional SHA-256.
+    VerifyPayload {
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        rsa_pubkey: PathBuf,
+        #[arg(long)]
+        ed25519_pubkey: PathBuf,
+        #[arg(long)]
+        metadata_sig: String,
+        #[arg(long)]
+        payload_sig: String,
+        #[arg(long)]
+        metadata_size: Option<u64>,
+        #[arg(long)]
+        expected_sha256: Option<String>,
+    },
+
+    /// Inspect channels, versions, and payload artifacts in a catalog file.
+    Inspect {
+        #[arg(long)]
+        catalog: PathBuf,
+    },
+}
+
+#[derive(Serialize)]
+struct SignedPayloadSummary {
+    filename: String,
+    size: u64,
+    sha256_b64: String,
+    sha256_hex: String,
+    metadata_size: u64,
+    metadata_signature_rsa: String,
+    payload_signature_ed25519: String,
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Keygen { out_dir, rsa_bits } => cmd_keygen(&out_dir, rsa_bits),
+        Commands::InitCatalog {
+            app_id,
+            board,
+            ed25519_key,
+            rsa_pubkey,
+            out,
+            ttl_hours,
+        } => cmd_init_catalog(&app_id, &board, &ed25519_key, &rsa_pubkey, &out, ttl_hours),
+        Commands::SignPayload {
+            file,
+            rsa_key,
+            ed25519_key,
+            metadata_size,
+        } => cmd_sign_payload(&file, &rsa_key, &ed25519_key, metadata_size),
+        Commands::Publish {
+            catalog,
+            channel,
+            version,
+            file,
+            rsa_key,
+            ed25519_key,
+            delta_from,
+            min_version,
+            rollout_pct,
+            max_days_to_scatter,
+            metadata_size,
+            storage_dir,
+            ttl_hours,
+            deadline,
+            release_notes_url,
+        } => cmd_publish(PublishArgs {
+            catalog,
+            channel,
+            version,
+            file,
+            rsa_key,
+            ed25519_key,
+            delta_from,
+            min_version,
+            rollout_pct,
+            max_days_to_scatter,
+            metadata_size,
+            storage_dir,
+            ttl_hours,
+            deadline,
+            release_notes_url,
+        }),
+        Commands::VerifyCatalog {
+            catalog,
+            pubkey,
+            allow_expired,
+        } => cmd_verify_catalog(&catalog, &pubkey, allow_expired),
+        Commands::VerifyPayload {
+            file,
+            rsa_pubkey,
+            ed25519_pubkey,
+            metadata_sig,
+            payload_sig,
+            metadata_size,
+            expected_sha256,
+        } => cmd_verify_payload(
+            &file,
+            &rsa_pubkey,
+            &ed25519_pubkey,
+            &metadata_sig,
+            &payload_sig,
+            metadata_size,
+            expected_sha256.as_deref(),
+        ),
+        Commands::Inspect { catalog } => cmd_inspect(&catalog),
+    }
+}
+
+fn cmd_keygen(out_dir: &Path, rsa_bits: usize) -> Result<()> {
+    fs::create_dir_all(out_dir)?;
+    let (ed_sk, _) = generate_ed25519_keypair();
+    save_ed25519_keys(
+        &ed_sk,
+        &out_dir.join("offutt-ed25519.key"),
+        &out_dir.join("offutt-ed25519.pub"),
+    )?;
+
+    let (rsa_sk, _) = generate_rsa_keypair(rsa_bits)?;
+    save_rsa_keys(
+        &rsa_sk,
+        &out_dir.join("update-payload-key.pem"),
+        &out_dir.join("update-payload-key.pub.pem"),
+    )?;
+
+    println!("Generated Offutt signing keys in {}:", out_dir.display());
+    println!("  offutt-ed25519.key         (mode 0600, keep offline)");
+    println!("  offutt-ed25519.pub         (deploy to offutt-server & device)");
+    println!("  update-payload-key.pem     (mode 0600, RSA-{rsa_bits}, keep offline)");
+    println!("  update-payload-key.pub.pem (deploy to /usr/share/update_engine/)");
+    Ok(())
+}
+
+fn cmd_init_catalog(
+    app_id: &str,
+    board: &str,
+    ed25519_key: &Path,
+    rsa_pubkey: &Path,
+    out: &Path,
+    ttl_hours: i64,
+) -> Result<()> {
+    if ttl_hours <= 0 {
+        bail!("--ttl-hours must be positive");
+    }
+    let signing_key = load_ed25519_signing_key(ed25519_key)?;
+    let rsa_pk = load_rsa_public_key(rsa_pubkey)?;
+    let rsa_pem = rsa_pk.to_public_key_pem(LineEnding::LF)?;
+
+    let now = Utc::now();
+    let catalog = Catalog::empty(
+        app_id.to_string(),
+        board.to_string(),
+        rsa_pem,
+        now,
+        now + Duration::hours(ttl_hours),
+    );
+    let envelope = sign_catalog(&catalog, &signing_key)?;
+    write_json_atomic(out, &envelope)?;
+    println!(
+        "Initialized signed catalog at {} (epoch 1, key_id {})",
+        out.display(),
+        envelope.key_id
+    );
+    Ok(())
+}
+
+fn cmd_sign_payload(
+    file: &Path,
+    rsa_key_path: &Path,
+    ed25519_key_path: &Path,
+    metadata_size: Option<u64>,
+) -> Result<()> {
+    let rsa_key = load_rsa_private_key(rsa_key_path)?;
+    let ed_key = load_ed25519_signing_key(ed25519_key_path)?;
+    let filename = extract_filename(file)?;
+
+    let digest = sha256_file(file)?;
+    let eff_meta_size = metadata_size.unwrap_or(digest.size);
+    let meta_digest = sha256_prefix(file, eff_meta_size)?;
+    let metadata_signature_rsa = sign_rsa_sha256_digest_b64(&rsa_key, &meta_digest)?;
+    let payload_signature_ed25519 = sign_payload_ed25519(&ed_key, &digest);
+
+    let summary = SignedPayloadSummary {
+        filename,
+        size: digest.size,
+        sha256_b64: digest.sha256_b64,
+        sha256_hex: digest.sha256_hex,
+        metadata_size: eff_meta_size,
+        metadata_signature_rsa,
+        payload_signature_ed25519,
+    };
+    println!("{}", serde_json::to_string_pretty(&summary)?);
+    Ok(())
+}
+
+struct PublishArgs {
+    catalog: PathBuf,
+    channel: String,
+    version: String,
+    file: PathBuf,
+    rsa_key: PathBuf,
+    ed25519_key: PathBuf,
+    delta_from: Option<String>,
+    min_version: Option<String>,
+    rollout_pct: u8,
+    max_days_to_scatter: u32,
+    metadata_size: Option<u64>,
+    storage_dir: Option<PathBuf>,
+    ttl_hours: i64,
+    deadline: Option<String>,
+    release_notes_url: Option<String>,
+}
+
+fn cmd_publish(args: PublishArgs) -> Result<()> {
+    if args.ttl_hours <= 0 {
+        bail!("--ttl-hours must be positive");
+    }
+    if args.rollout_pct > 100 {
+        bail!("--rollout-pct must be between 0 and 100");
+    }
+
+    let parsed_ver = ReleaseVersion::parse(&args.version)?;
+    let channel_name = normalize_channel_name(&args.channel);
+    let filename = extract_filename(&args.file)?;
+
+    let rsa_key = load_rsa_private_key(&args.rsa_key)?;
+    let ed_key = load_ed25519_signing_key(&args.ed25519_key)?;
+    let verifying_key = ed_key.verifying_key();
+
+    let raw_env = fs::read_to_string(&args.catalog)
+        .with_context(|| format!("failed to read catalog '{}'", args.catalog.display()))?;
+    let envelope: SignedCatalogEnvelope = serde_json::from_str(&raw_env)?;
+    let now = Utc::now();
+    let mut catalog = verify_and_decode_with_options(&envelope, &verifying_key, now, true)
+        .context("existing catalog failed Ed25519 signature verification")?;
+
+    let digest = sha256_file(&args.file)?;
+    let eff_meta_size = args.metadata_size.unwrap_or(digest.size);
+    let meta_digest = sha256_prefix(&args.file, eff_meta_size)?;
+    let metadata_signature_rsa = sign_rsa_sha256_digest_b64(&rsa_key, &meta_digest)?;
+    let payload_signature_ed25519 = sign_payload_ed25519(&ed_key, &digest);
+
+    let artifact = PayloadArtifact {
+        filename: filename.clone(),
+        size: digest.size,
+        sha256_b64: digest.sha256_b64,
+        sha256_hex: digest.sha256_hex,
+        metadata_size: eff_meta_size,
+        metadata_signature_rsa,
+        payload_signature_ed25519,
+        is_delta: args.delta_from.is_some(),
+        source_version: args.delta_from.clone(),
+    };
+
+    let channel_entry = catalog
+        .channels
+        .entry(channel_name.clone())
+        .or_insert_with(|| ChannelState {
+            name: channel_name.clone(),
+            latest_version: None,
+            min_allowed_version: None,
+            releases: BTreeMap::new(),
+        });
+
+    if let Some(ref min_ver_str) = args.min_version {
+        ReleaseVersion::parse(min_ver_str)?;
+        channel_entry.min_allowed_version = Some(min_ver_str.clone());
+    }
+
+    if let Some(ref src_ver) = args.delta_from {
+        ReleaseVersion::parse(src_ver)?;
+        let release = channel_entry
+            .releases
+            .get_mut(&args.version)
+            .with_context(|| {
+                format!(
+                    "cannot publish delta for '{channel_name}/{}' before publishing its full payload",
+                    args.version
+                )
+            })?;
+        release.delta_payloads.insert(src_ver.clone(), artifact);
+    } else {
+        let existing_deltas = channel_entry
+            .releases
+            .get(&args.version)
+            .map(|r| r.delta_payloads.clone())
+            .unwrap_or_default();
+        channel_entry.releases.insert(
+            args.version.clone(),
+            ReleaseEntry {
+                version: args.version.clone(),
+                published_at: now,
+                rollout_percentage: args.rollout_pct,
+                max_days_to_scatter: args.max_days_to_scatter,
+                deadline: args.deadline,
+                full_payload: artifact,
+                delta_payloads: existing_deltas,
+                release_notes_url: args.release_notes_url,
+            },
+        );
+        let should_promote = match &channel_entry.latest_version {
+            None => true,
+            Some(existing) => parsed_ver >= ReleaseVersion::parse(existing)?,
+        };
+        if should_promote {
+            channel_entry.latest_version = Some(args.version.clone());
+        }
+    }
+
+    if let Some(ref storage_dir) = args.storage_dir {
+        fs::create_dir_all(storage_dir)?;
+        let dest = storage_dir.join(&filename);
+        copy_atomic(&args.file, &dest)?;
+    }
+
+    catalog.epoch = catalog
+        .epoch
+        .checked_add(1)
+        .context("catalog epoch overflow")?;
+    catalog.generated_at = now;
+    catalog.expires_at = now + Duration::hours(args.ttl_hours);
+
+    let updated_envelope = sign_catalog(&catalog, &ed_key)?;
+    write_json_atomic(&args.catalog, &updated_envelope)?;
+
+    println!(
+        "Published {} payload '{}' for channel '{}' version {} (new epoch: {}, expires: {})",
+        if args.delta_from.is_some() {
+            "delta"
+        } else {
+            "full"
+        },
+        filename,
+        channel_name,
+        args.version,
+        catalog.epoch,
+        catalog.expires_at.to_rfc3339()
+    );
+    Ok(())
+}
+
+fn cmd_verify_catalog(catalog_path: &Path, pubkey_path: &Path, allow_expired: bool) -> Result<()> {
+    let verifying_key = load_ed25519_verifying_key(pubkey_path)?;
+    let raw = fs::read_to_string(catalog_path)?;
+    let envelope: SignedCatalogEnvelope = serde_json::from_str(&raw)?;
+    let catalog =
+        verify_and_decode_with_options(&envelope, &verifying_key, Utc::now(), allow_expired)?;
+    println!(
+        "Catalog OK: app_id={} board={} epoch={} key_id={} expires_at={}",
+        catalog.app_id,
+        catalog.board,
+        catalog.epoch,
+        envelope.key_id,
+        catalog.expires_at.to_rfc3339()
+    );
+    Ok(())
+}
+
+fn cmd_verify_payload(
+    file: &Path,
+    rsa_pubkey_path: &Path,
+    ed25519_pubkey_path: &Path,
+    metadata_sig: &str,
+    payload_sig: &str,
+    metadata_size: Option<u64>,
+    expected_sha256: Option<&str>,
+) -> Result<()> {
+    let rsa_pk = load_rsa_public_key(rsa_pubkey_path)?;
+    let ed_vk = load_ed25519_verifying_key(ed25519_pubkey_path)?;
+    let digest = sha256_file(file)?;
+
+    if let Some(expected) = expected_sha256 {
+        let normalized = expected.trim();
+        let matches =
+            normalized.eq_ignore_ascii_case(&digest.sha256_hex) || normalized == digest.sha256_b64;
+        if !matches {
+            bail!(
+                "SHA-256 mismatch: expected '{}', got hex '{}' (b64 '{}')",
+                normalized,
+                digest.sha256_hex,
+                digest.sha256_b64
+            );
+        }
+    }
+
+    let eff_meta_size = metadata_size.unwrap_or(digest.size);
+    let meta_digest = sha256_prefix(file, eff_meta_size)?;
+    verify_rsa_sha256_digest_b64(&rsa_pk, &meta_digest, metadata_sig)?;
+    verify_payload_ed25519(&ed_vk, &digest, payload_sig)?;
+
+    println!(
+        "Payload OK: file={} size={} sha256={} metadata_rsa=valid payload_ed25519=valid",
+        file.display(),
+        digest.size,
+        digest.sha256_hex
+    );
+    Ok(())
+}
+
+fn cmd_inspect(catalog_path: &Path) -> Result<()> {
+    let raw = fs::read_to_string(catalog_path)?;
+    let envelope: SignedCatalogEnvelope = serde_json::from_str(&raw)?;
+    let catalog: Catalog = serde_json::from_str(&envelope.catalog_json)?;
+
+    println!("Catalog: {}", catalog_path.display());
+    println!("  App ID:       {}", catalog.app_id);
+    println!("  Board:        {}", catalog.board);
+    println!("  Epoch:        {}", catalog.epoch);
+    println!("  Key ID:       {}", envelope.key_id);
+    println!("  Generated At: {}", catalog.generated_at.to_rfc3339());
+    println!("  Expires At:   {}", catalog.expires_at.to_rfc3339());
+    println!("  Channels:");
+    for (name, ch) in &catalog.channels {
+        println!(
+            "    - {}: latest={} min_allowed={} releases={}",
+            name,
+            ch.latest_version.as_deref().unwrap_or("<none>"),
+            ch.min_allowed_version.as_deref().unwrap_or("<none>"),
+            ch.releases.len()
+        );
+        for (ver, rel) in &ch.releases {
+            println!(
+                "        * {} (rollout={}%, full={}, deltas={})",
+                ver,
+                rel.rollout_percentage,
+                rel.full_payload.filename,
+                rel.delta_payloads.len()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn extract_filename(path: &Path) -> Result<String> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("payload path has no valid UTF-8 filename")?;
+    validate_payload_filename(name)?;
+    Ok(name.to_string())
+}
+
+fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("invalid output path")?;
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
+    let json = serde_json::to_string_pretty(value)?;
+    {
+        let mut f = File::create(&tmp_path)?;
+        f.write_all(json.as_bytes())?;
+        f.write_all(b"\n")?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp_path, path)?;
+    Ok(())
+}
+
+fn copy_atomic(src: &Path, dst: &Path) -> Result<()> {
+    if src.canonicalize().ok() == dst.canonicalize().ok() {
+        return Ok(());
+    }
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = dst
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("invalid destination path")?;
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
+    let mut reader = File::open(src)?;
+    let mut writer = File::create(&tmp_path)?;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n])?;
+    }
+    writer.sync_all()?;
+    drop(writer);
+    fs::rename(&tmp_path, dst)?;
+    Ok(())
+}

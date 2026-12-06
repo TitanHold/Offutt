@@ -1,0 +1,29 @@
+# Example configuration for Offutt (TitaniumOS Omaha v3 Update Server)
+
+[server]
+bind_addr = "0.0.0.0:8080"
+public_base_url = "https://offutt.titaniumos.org"
+
+[catalog]
+path = "/var/lib/offutt/catalog.json"
+ed25519_pubkey_path = "/etc/offutt/offutt-ed25519.pub"
+
+[storage]
+# Supported backends: "local" or "s3" (compatible with Cloudflare R2 & S3)
+backend = "local"
+local_dir = "/var/lib/offutt/payloads"
+
+# Example Cloudflare R2 / S3 configuration:
+# backend = "s3"
+# s3_endpoint = "https://<account-id>.r2.cloudflarestorage.com"
+# s3_bucket = "titaniumos-updates"
+# s3_region = "auto"
+# s3_key_prefix = "amd64-titanium"
+# # Optional: serve directly from a custom public R2/CDN domain instead of presigned redirects:
+# s3_public_base_url = "https://dl.titaniumos.org"
+# # Or provide credentials via env vars OFFUTT_S3_ACCESS_KEY_ID / OFFUTT_S3_SECRET_ACCESS_KEY
+# s3_presign_ttl_secs = 900
+
+[security]
+max_omaha_body_bytes = 65536
+enforce_catalog_expiry = true

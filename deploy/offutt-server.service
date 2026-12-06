@@ -1,0 +1,41 @@
+[Unit]
+Description=Offutt — TitaniumOS Zero-Telemetry Omaha v3 Update Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=offutt
+Group=offutt
+ExecStart=/usr/local/bin/offutt-server /etc/offutt/offutt.toml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5s
+
+# Process & filesystem hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=/etc/offutt
+ReadWritePaths=/var/lib/offutt
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+MemoryDenyWriteExecute=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+CapabilityBoundingSet=
+AmbientCapabilities=
+IPAddressDeny=any
+IPAddressAllow=any
+
+[Install]
+WantedBy=multi-user.target
