@@ -20,8 +20,9 @@ local_dir = "/var/lib/offutt/payloads"
 # s3_bucket = "titaniumos-updates"
 # s3_region = "auto"
 # s3_key_prefix = "amd64-titanium"
-# # Optional: serve directly from a custom public R2/CDN domain instead of presigned redirects:
-# s3_public_base_url = "https://dl.offutt.ca"
+# # Optional: serve directly from R2/CDN instead of presigned redirects. Must stay under
+# # https://offutt.ca/ - TitaniumOS update_engine rejects payload URLs on any other host.
+# s3_public_base_url = "https://offutt.ca/payloads"
 # # Or provide credentials via env vars OFFUTT_S3_ACCESS_KEY_ID / OFFUTT_S3_SECRET_ACCESS_KEY
 # s3_presign_ttl_secs = 900
 
