@@ -361,7 +361,7 @@ fn cmd_sign_payload(
     let filename = extract_filename(file)?;
 
     let digest = sha256_file(file)?;
-    let eff_meta_size = resolve_metadata_size(file, metadata_size)?;
+    let eff_meta_size = resolve_metadata_size(file, metadata_size, true)?;
     let meta_digest = sha256_prefix(file, eff_meta_size)?;
     let metadata_signature_rsa = sign_rsa_sha256_digest_b64(&rsa_key, &meta_digest)?;
     let payload_signature_ed25519 = sign_payload_ed25519(&ed_key, &digest);
@@ -429,7 +429,7 @@ fn cmd_publish(args: PublishArgs) -> Result<()> {
         .context("existing catalog failed hybrid Ed25519 + ML-DSA-87 verification")?;
 
     let digest = sha256_file(&args.file)?;
-    let eff_meta_size = resolve_metadata_size(&args.file, args.metadata_size)?;
+    let eff_meta_size = resolve_metadata_size(&args.file, args.metadata_size, false)?;
     let meta_digest = sha256_prefix(&args.file, eff_meta_size)?;
     let metadata_signature_rsa = sign_rsa_sha256_digest_b64(&rsa_key, &meta_digest)?;
     let payload_signature_ed25519 = sign_payload_ed25519(&ed_key, &digest);
@@ -608,7 +608,7 @@ fn cmd_verify_payload(args: VerifyPayloadArgs) -> Result<()> {
         }
     }
 
-    let eff_meta_size = resolve_metadata_size(&args.file, args.metadata_size)?;
+    let eff_meta_size = resolve_metadata_size(&args.file, args.metadata_size, true)?;
     let meta_digest = sha256_prefix(&args.file, eff_meta_size)?;
     verify_rsa_sha256_digest_b64(&rsa_pk, &meta_digest, &args.metadata_sig)?;
     verify_payload_ed25519(&ed_vk, &digest, &args.payload_sig)?;
@@ -727,10 +727,18 @@ fn copy_atomic(src: &Path, dst: &Path) -> Result<()> {
 /// Determines the byte length covered by `MetadataSignatureRsa`.
 ///
 /// For ChromiumOS `CrAU` payloads the size is read from the payload header;
-/// an explicit `--metadata-size` must agree with it. Non-`CrAU` files require
-/// an explicit `--metadata-size`, because signing the whole file produces a
-/// signature that update_engine rejects.
-fn resolve_metadata_size(file: &Path, explicit: Option<u64>) -> Result<u64> {
+/// an explicit `--metadata-size` must agree with it.
+///
+/// For non-`CrAU` files, `publish` (`allow_whole_file = false`) requires an
+/// explicit `--metadata-size`, because a whole-file signature is rejected by
+/// update_engine. `sign-payload` / `verify-payload` (`allow_whole_file = true`)
+/// keep signing the whole file, which is what detached disk-image
+/// signatures (`<image>.offutt.sig.json`) use.
+fn resolve_metadata_size(
+    file: &Path,
+    explicit: Option<u64>,
+    allow_whole_file: bool,
+) -> Result<u64> {
     let parsed = crau_metadata_size(file)
         .with_context(|| format!("failed to read CrAU header of {}", file.display()))?;
     match (parsed, explicit) {
@@ -740,6 +748,7 @@ fn resolve_metadata_size(file: &Path, explicit: Option<u64>) -> Result<u64> {
         ),
         (Some(p), _) => Ok(p),
         (None, Some(e)) => Ok(e),
+        (None, None) if allow_whole_file => Ok(fs::metadata(file)?.len()),
         (None, None) => bail!(
             "{} is not a CrAU update payload; pass --metadata-size explicitly",
             file.display()
