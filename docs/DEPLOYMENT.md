@@ -94,12 +94,20 @@ s3_endpoint = "https://<account-id>.r2.cloudflarestorage.com"
 s3_bucket = "titaniumos-updates"
 s3_region = "auto"
 s3_key_prefix = "amd64-titanium"
-# Option A: public CDN domain for direct Omaha codebase URLs
-s3_public_base_url = "https://dl.offutt.ca"
+# Option A (recommended): serve the bucket under the pinned update origin,
+# e.g. a Cloudflare R2 custom-domain route or Worker on offutt.ca/payloads/*.
+s3_public_base_url = "https://offutt.ca/payloads"
 # Option B: omit s3_public_base_url and set OFFUTT_S3_ACCESS_KEY_ID / OFFUTT_S3_SECRET_ACCESS_KEY
 # to issue short-lived AWS SigV4 presigned 302 redirects from /payloads/{filename}.
 s3_presign_ttl_secs = 900
 ```
+
+### Payload URLs must stay on `https://offutt.ca/`
+
+TitaniumOS patch `0002-update-engine-offutt-pinning.patch` rejects any Omaha payload URL that does not start with `https://offutt.ca/`. That rules out a separate download host:
+
+- **Option A** must use a base URL under `https://offutt.ca/`, such as `https://offutt.ca/payloads` routed to the R2 bucket. A different host such as `https://dl.offutt.ca` makes every device reject the update.
+- **Option B** keeps the advertised URL on `https://offutt.ca/payloads/`, but update_engine then follows the `302` to `*.r2.cloudflarestorage.com` (or S3). Integrity still holds, because the SHA-256 hash and the RSA, Ed25519 and ML-DSA-87 signatures are checked after download. However, devices then talk directly to the storage provider, which reveals their IP addresses to a third party and makes downloads depend on that host. Prefer Option A, or local storage, for production.
 
 ## 5. Post-Quantum TLS 1.3 Reverse Proxy (`https://offutt.ca`)
 
