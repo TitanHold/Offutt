@@ -70,6 +70,8 @@ When an update is available, `<action>` includes both ChromiumOS `update_engine`
 </response>
 ```
 
+**Encoding note:** `<package hash_sha256>` is the payload SHA-256 as **lowercase hex**, because ChromiumOS `update_engine` decodes it with `base::HexStringToBytes` and rejects anything else with `kOmahaResponseInvalid`. `<action sha256>` and the `Offutt*` attributes are **Base64**.
+
 ## HTTP JSON & Artifact Endpoints
 
 - `GET /api/v1/channels` — Channel summary, `latest_version`, `min_allowed_version`, catalog `epoch`, `key_id`, `pqc_key_id`, and `expires_at`.

@@ -44,7 +44,7 @@ fn build_fixture(expired: bool) -> TestFixture {
 
     let (ed_sk, ed_vk) = generate_ed25519_keypair();
     let (pqc_pk, pqc_sk) = generate_mldsa87_keypair().unwrap();
-    let (rsa_sk, rsa_pk) = generate_rsa_keypair(2048).unwrap();
+    let (rsa_sk, rsa_pk) = generate_rsa_keypair(4096).unwrap();
     let rsa_pub_pem = rsa_pk.to_public_key_pem(LineEnding::LF).unwrap();
 
     let full_name = "titaniumos-2026.12.05.0-full.bin";
@@ -230,6 +230,20 @@ async fn omaha_serves_delta_full_noupdate_and_security_headers() {
     assert!(body.contains("OffuttSignatureMlDsa87="));
     assert!(body.contains("titaniumos-2026.12.04.0-to-2026.12.05.0-delta.bin"));
     assert!(body.contains("https://offutt.ca/payloads/"));
+    // update_engine decodes <package hash_sha256> with base::HexStringToBytes,
+    // so it must be exactly 64 lowercase hex characters (not Base64).
+    let hash_attr = body
+        .split("hash_sha256=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("hash_sha256 attribute present");
+    assert_eq!(hash_attr.len(), 64, "hash_sha256 must be hex: {hash_attr}");
+    assert!(
+        hash_attr
+            .chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)),
+        "hash_sha256 must be lowercase hex: {hash_attr}"
+    );
 
     // 2. Full update fallback (no delta_okay)
     let full_req_xml = delta_req_xml.replace("delta_okay=\"true\"", "delta_okay=\"false\"");

@@ -190,9 +190,10 @@ pub fn verify_mldsa87_b64(
 // --- RSA (ChromiumOS update_engine MetadataSignatureRsa compatibility) ---
 
 pub fn generate_rsa_keypair(bits: usize) -> Result<(RsaPrivateKey, RsaPublicKey)> {
-    if bits < 2048 {
+    // docs/PQC.md: RSA-4096 minimum for MetadataSignatureRsa; RSA-2048 is prohibited.
+    if bits < 4096 {
         return Err(OffuttError::Crypto(format!(
-            "RSA key size {bits} is too small; minimum is 2048 bits (4096 recommended)"
+            "RSA key size {bits} is too small; minimum is 4096 bits"
         )));
     }
     let mut rng = OsRng;
@@ -293,6 +294,55 @@ pub fn sha256_file(path: &Path) -> Result<FileDigest> {
         sha512_hex: hex::encode(sha512_bytes),
         sha512_b64: BASE64.encode(sha512_bytes),
     })
+}
+
+/// Reads the ChromiumOS `CrAU` update payload header and returns the size of
+/// the payload metadata (header + manifest) that `MetadataSignatureRsa` must
+/// cover, matching update_engine's `PayloadMetadata::GetMetadataSize()`.
+///
+/// Returns `Ok(None)` when the file is not a `CrAU` payload.
+pub fn crau_metadata_size(path: &Path) -> Result<Option<u64>> {
+    let mut header = [0u8; 24];
+    let mut f = File::open(path)?;
+    let mut read = 0;
+    while read < header.len() {
+        let n = f.read(&mut header[read..])?;
+        if n == 0 {
+            break;
+        }
+        read += n;
+    }
+    if read < 20 || &header[..4] != b"CrAU" {
+        return Ok(None);
+    }
+    let major = u64::from_be_bytes(header[4..12].try_into().expect("8 bytes"));
+    let manifest_size = u64::from_be_bytes(header[12..20].try_into().expect("8 bytes"));
+    let header_size: u64 = match major {
+        1 => 20,
+        2 => {
+            if read < 24 {
+                return Err(OffuttError::Crypto(
+                    "truncated CrAU v2 payload header".into(),
+                ));
+            }
+            24
+        }
+        other => {
+            return Err(OffuttError::Crypto(format!(
+                "unsupported CrAU payload major version {other}"
+            )))
+        }
+    };
+    let meta = header_size
+        .checked_add(manifest_size)
+        .ok_or_else(|| OffuttError::Crypto("CrAU manifest size overflows metadata size".into()))?;
+    let file_len = fs::metadata(path)?.len();
+    if meta > file_len {
+        return Err(OffuttError::Crypto(format!(
+            "CrAU metadata size {meta} exceeds payload length {file_len}"
+        )));
+    }
+    Ok(Some(meta))
 }
 
 pub fn sha256_prefix(path: &Path, byte_len: u64) -> Result<[u8; 32]> {
@@ -468,8 +518,51 @@ mod tests {
     }
 
     #[test]
+    fn rsa_keygen_rejects_below_4096_bits() {
+        assert!(generate_rsa_keypair(2048).is_err());
+        assert!(generate_rsa_keypair(3072).is_err());
+    }
+
+    #[test]
+    fn crau_metadata_size_parses_v2_and_rejects_bad_headers() {
+        let dir = std::env::temp_dir().join(format!("offutt-crau-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let v2 = dir.join("v2.bin");
+        let mut bytes = b"CrAU".to_vec();
+        bytes.extend_from_slice(&2u64.to_be_bytes());
+        bytes.extend_from_slice(&100u64.to_be_bytes());
+        bytes.extend_from_slice(&256u32.to_be_bytes());
+        bytes.extend_from_slice(&[0u8; 1000]);
+        fs::write(&v2, &bytes).unwrap();
+        assert_eq!(crau_metadata_size(&v2).unwrap(), Some(124));
+
+        let not_crau = dir.join("plain.bin");
+        fs::write(&not_crau, b"not a payload at all, just bytes").unwrap();
+        assert_eq!(crau_metadata_size(&not_crau).unwrap(), None);
+
+        let too_big = dir.join("toobig.bin");
+        let mut bytes = b"CrAU".to_vec();
+        bytes.extend_from_slice(&2u64.to_be_bytes());
+        bytes.extend_from_slice(&u64::MAX.to_be_bytes());
+        bytes.extend_from_slice(&0u32.to_be_bytes());
+        fs::write(&too_big, &bytes).unwrap();
+        assert!(crau_metadata_size(&too_big).is_err());
+
+        let bad_ver = dir.join("v9.bin");
+        let mut bytes = b"CrAU".to_vec();
+        bytes.extend_from_slice(&9u64.to_be_bytes());
+        bytes.extend_from_slice(&0u64.to_be_bytes());
+        bytes.extend_from_slice(&0u32.to_be_bytes());
+        fs::write(&bad_ver, &bytes).unwrap();
+        assert!(crau_metadata_size(&bad_ver).is_err());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn rsa_ed25519_mldsa87_and_sha512_payload_roundtrip() {
-        let (sk, pk) = generate_rsa_keypair(2048).unwrap();
+        let (sk, pk) = generate_rsa_keypair(4096).unwrap();
         let dir = std::env::temp_dir().join(format!("offutt-crypto-test-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let payload_path = dir.join("test_payload.bin");

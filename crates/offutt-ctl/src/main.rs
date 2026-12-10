@@ -11,7 +11,7 @@ use offutt_core::catalog::{
     PayloadArtifact, ReleaseEntry, SignedCatalogEnvelope, DEFAULT_APP_ID, DEFAULT_BOARD,
 };
 use offutt_core::crypto::{
-    generate_ed25519_keypair, generate_mldsa87_keypair, generate_rsa_keypair,
+    crau_metadata_size, generate_ed25519_keypair, generate_mldsa87_keypair, generate_rsa_keypair,
     load_ed25519_signing_key, load_ed25519_verifying_key, load_mldsa87_private_key,
     load_mldsa87_public_key, load_rsa_private_key, load_rsa_public_key, save_ed25519_keys,
     save_mldsa87_keys, save_rsa_keys, sha256_file, sha256_prefix, sign_payload_ed25519,
@@ -361,7 +361,7 @@ fn cmd_sign_payload(
     let filename = extract_filename(file)?;
 
     let digest = sha256_file(file)?;
-    let eff_meta_size = metadata_size.unwrap_or(digest.size);
+    let eff_meta_size = resolve_metadata_size(file, metadata_size)?;
     let meta_digest = sha256_prefix(file, eff_meta_size)?;
     let metadata_signature_rsa = sign_rsa_sha256_digest_b64(&rsa_key, &meta_digest)?;
     let payload_signature_ed25519 = sign_payload_ed25519(&ed_key, &digest);
@@ -429,7 +429,7 @@ fn cmd_publish(args: PublishArgs) -> Result<()> {
         .context("existing catalog failed hybrid Ed25519 + ML-DSA-87 verification")?;
 
     let digest = sha256_file(&args.file)?;
-    let eff_meta_size = args.metadata_size.unwrap_or(digest.size);
+    let eff_meta_size = resolve_metadata_size(&args.file, args.metadata_size)?;
     let meta_digest = sha256_prefix(&args.file, eff_meta_size)?;
     let metadata_signature_rsa = sign_rsa_sha256_digest_b64(&rsa_key, &meta_digest)?;
     let payload_signature_ed25519 = sign_payload_ed25519(&ed_key, &digest);
@@ -608,7 +608,7 @@ fn cmd_verify_payload(args: VerifyPayloadArgs) -> Result<()> {
         }
     }
 
-    let eff_meta_size = args.metadata_size.unwrap_or(digest.size);
+    let eff_meta_size = resolve_metadata_size(&args.file, args.metadata_size)?;
     let meta_digest = sha256_prefix(&args.file, eff_meta_size)?;
     verify_rsa_sha256_digest_b64(&rsa_pk, &meta_digest, &args.metadata_sig)?;
     verify_payload_ed25519(&ed_vk, &digest, &args.payload_sig)?;
@@ -722,4 +722,27 @@ fn copy_atomic(src: &Path, dst: &Path) -> Result<()> {
     drop(writer);
     fs::rename(&tmp_path, dst)?;
     Ok(())
+}
+
+/// Determines the byte length covered by `MetadataSignatureRsa`.
+///
+/// For ChromiumOS `CrAU` payloads the size is read from the payload header;
+/// an explicit `--metadata-size` must agree with it. Non-`CrAU` files require
+/// an explicit `--metadata-size`, because signing the whole file produces a
+/// signature that update_engine rejects.
+fn resolve_metadata_size(file: &Path, explicit: Option<u64>) -> Result<u64> {
+    let parsed = crau_metadata_size(file)
+        .with_context(|| format!("failed to read CrAU header of {}", file.display()))?;
+    match (parsed, explicit) {
+        (Some(p), Some(e)) if p != e => bail!(
+            "--metadata-size {e} does not match the CrAU payload header ({p}) in {}",
+            file.display()
+        ),
+        (Some(p), _) => Ok(p),
+        (None, Some(e)) => Ok(e),
+        (None, None) => bail!(
+            "{} is not a CrAU update payload; pass --metadata-size explicitly",
+            file.display()
+        ),
+    }
 }
