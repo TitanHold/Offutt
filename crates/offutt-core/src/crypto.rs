@@ -828,3 +828,52 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 }
+
+/// Cross-implementation vectors. TitaniumOS update_engine (patch 0002) and its
+/// fuzz harness pin the same SHA-256 digests of these signing messages, so any
+/// layout change here must be mirrored on the device.
+#[cfg(test)]
+mod cross_impl_vectors {
+    use super::*;
+
+    #[test]
+    fn signing_message_digests_match_device_vectors() {
+        let d = FileDigest {
+            size: 1,
+            sha256_bytes: [0x42; 32],
+            sha256_hex: String::new(),
+            sha256_b64: String::new(),
+            sha512_bytes: [0x55; 64],
+            sha512_hex: String::new(),
+            sha512_b64: String::new(),
+        };
+        let b = PayloadBinding::new(
+            "{717a4105-a3d6-46e2-9e41-717a41050001}",
+            "AMD64-Titanium",
+            "Stable-Channel",
+            "2026.12.05.0",
+            Some("2026.12.04.0"),
+        );
+        let digest = |m: Vec<u8>| hex::encode(Sha256::digest(&m));
+        assert_eq!(
+            digest(bound_payload_signing_message(&d, &b).unwrap()),
+            "4fcb5e379c694fdf305e38e585151f4733e3d4a2497d710e1c989694ecbe325e"
+        );
+        assert_eq!(
+            digest(bound_payload_pqc_signing_message(&d, &b).unwrap()),
+            "6bb2639659db6e5428fd5406fd31fb1d4f6da9a5d831d34582518004bbf46ebf"
+        );
+        assert_eq!(
+            digest(
+                freshness_message(
+                    "{717a4105-a3d6-46e2-9e41-717a41050001}",
+                    "amd64-titanium",
+                    42,
+                    1765497600
+                )
+                .unwrap()
+            ),
+            "ced89931cfadcb0abf97a7a5faa3c7514455f87c5943cd7cae2fae29c2521aaa"
+        );
+    }
+}
