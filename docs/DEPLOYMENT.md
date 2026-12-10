@@ -41,6 +41,8 @@ offutt-ctl publish \
   --ttl-hours 168
 ```
 
+`--metadata-size` is optional for ChromiumOS `CrAU` payloads: `offutt-ctl` reads the metadata size from the payload header and refuses a value that disagrees with it. Non-`CrAU` files must pass `--metadata-size` explicitly. RSA payload keys must be at least 4096 bits.
+
 Verify locally before pushing `catalog.json` to the online server:
 
 ```bash

@@ -454,7 +454,10 @@ pub fn render_omaha_response(outcomes: &[OmahaAppOutcome], now: DateTime<Utc>) -
                 let size_str = dir.payload.size.to_string();
                 let mut pkg = BytesStart::new("package");
                 pkg.push_attribute(("name", dir.payload.filename.as_str()));
-                pkg.push_attribute(("hash_sha256", dir.payload.sha256_b64.as_str()));
+                // ChromiumOS update_engine decodes `hash_sha256` with
+                // base::HexStringToBytes (omaha_response_handler_action.cc), so
+                // this attribute MUST be lowercase hex, not Base64.
+                pkg.push_attribute(("hash_sha256", dir.payload.sha256_hex.as_str()));
                 pkg.push_attribute(("size", size_str.as_str()));
                 pkg.push_attribute(("required", "true"));
                 writer.write_event(Event::Empty(pkg))?;
@@ -632,6 +635,11 @@ mod tests {
                     render_omaha_response(&[OmahaAppOutcome::UpdateAvailable(dir)], now).unwrap();
                 assert!(xml.contains("IsDeltaPayload=\"true\""));
                 assert!(xml.contains("MetadataSignatureRsa=\"RSASIG_DELTA\""));
+                // <package hash_sha256> is hex (update_engine HexStringToBytes);
+                // <action sha256> stays Base64.
+                assert!(xml.contains("hash_sha256=\"1111\""));
+                assert!(!xml.contains("hash_sha256=\"BBBB\""));
+                assert!(xml.contains("sha256=\"BBBB\""));
                 assert!(xml.contains("OffuttSha512=\"BBBB512\""));
                 assert!(xml.contains("OffuttSignatureEd25519=\"EDSIG_DELTA\""));
                 assert!(xml.contains("OffuttSignatureMlDsa87=\"PQCSIG_DELTA\""));
