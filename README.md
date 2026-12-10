@@ -1,6 +1,6 @@
 # Offutt
 
-**Offutt** is the zero-telemetry, Omaha v3-compatible update server and cryptographic release distribution toolkit for **[TitaniumOS](https://github.com/adpaolucci/TitaniumOS)** ([titaniumos.org](https://titaniumos.org)).
+**Offutt** is the zero-telemetry, Omaha v3-compatible update server and cryptographic release distribution toolkit for **[TitaniumOS](https://github.com/TitanHold/TitaniumOS)** ([titaniumos.org](https://titaniumos.org)).
 
 ## Architecture
 
