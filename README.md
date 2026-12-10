@@ -4,7 +4,7 @@
 
 ## Architecture
 
-- **`crates/offutt-core`**: Deterministic signed catalog model (`SignedCatalogEnvelope` schema v2), hybrid **Ed25519 + FIPS 204 ML-DSA-87** + RSA-4096 cryptographic primitives, streaming SHA-256 & **SHA-512** verification, anti-freeze expiration & monotonic epoch validation, Omaha v3 XML parser/renderer, and local/S3/R2 SigV4 storage abstraction.
+- **`crates/offutt-core`**: Deterministic signed catalog model (`SignedCatalogEnvelope` schema v3), hybrid **Ed25519 + FIPS 204 ML-DSA-87** + RSA-4096 cryptographic primitives, streaming SHA-256 & **SHA-512** verification, anti-freeze expiration & monotonic epoch validation, Omaha v3 XML parser/renderer, and local/S3/R2 SigV4 storage abstraction.
 - **`crates/offutt-server`**: Pure-Rust Axum/Tokio HTTP server exposing `POST /service/update2` (Omaha v3), `GET /api/v1/channels`, `GET /api/v1/channels/{channel}/latest`, `GET /api/v1/catalog.json`, `GET /payloads/{filename}` (with full HTTP `Range` byte serving and immutable cache headers), `GET /healthz`, and privacy-safe `GET /metrics`. Supports atomic `SIGHUP` catalog reload with dual Ed25519 + ML-DSA-87 verification.
 - **`crates/offutt-ctl`**: Air-gapped release CLI for key generation (`Ed25519`, `ML-DSA-87`, `RSA-4096`), catalog initialization, full/delta payload signing, atomic catalog publishing, and offline hybrid verification.
 

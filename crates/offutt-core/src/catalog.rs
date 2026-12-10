@@ -7,13 +7,15 @@ use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
 use crate::crypto::{
-    ed25519_key_id, mldsa87_key_id, sign_ed25519_b64, sign_mldsa87_b64, verify_ed25519_b64,
-    verify_mldsa87_b64, CATALOG_MLDSA_CONTEXT,
+    ed25519_key_id, freshness_message, mldsa87_key_id, sign_ed25519_b64, sign_mldsa87_b64,
+    verify_ed25519_b64, verify_mldsa87_b64, CATALOG_MLDSA_CONTEXT, FRESHNESS_MLDSA_CONTEXT,
 };
 use crate::error::{OffuttError, Result};
 use crate::version::ReleaseVersion;
 
-pub const CATALOG_SCHEMA_VERSION: u32 = 2;
+/// Schema 3: payload signatures are v2 (bound to app ID, board, channel and
+/// version) and the envelope carries an offline-signed freshness statement.
+pub const CATALOG_SCHEMA_VERSION: u32 = 3;
 pub const DEFAULT_APP_ID: &str = "{717A4105-A3D6-46E2-9E41-717A41050001}";
 pub const DEFAULT_BOARD: &str = "amd64-titanium";
 pub const CANONICAL_CHANNELS: [&str; 4] = ["stable", "beta", "alpha", "canary"];
@@ -73,6 +75,22 @@ pub struct SignedCatalogEnvelope {
     pub key_id: String,
     pub signature_ml_dsa_87: String,
     pub pqc_key_id: String,
+    /// Ed25519 over `crypto::freshness_message(app_id, board, epoch, expires_at)`.
+    pub freshness_signature_ed25519: String,
+    /// ML-DSA-87 (context `offutt-freshness-v1`) over the same message.
+    pub freshness_signature_ml_dsa_87: String,
+}
+
+impl Catalog {
+    /// The exact bytes covered by the envelope's freshness signatures.
+    pub fn freshness_message(&self) -> Result<Vec<u8>> {
+        freshness_message(
+            &self.app_id,
+            &self.board,
+            self.epoch,
+            self.expires_at.timestamp(),
+        )
+    }
 }
 
 pub fn normalize_channel_name(track: &str) -> String {
@@ -187,12 +205,18 @@ pub fn sign_catalog(
         CATALOG_MLDSA_CONTEXT,
     )?;
     let pqc_key_id = mldsa87_key_id(mldsa_verifying_key);
+    let fresh_msg = catalog.freshness_message()?;
+    let freshness_signature_ed25519 = sign_ed25519_b64(ed_signing_key, &fresh_msg);
+    let freshness_signature_ml_dsa_87 =
+        sign_mldsa87_b64(mldsa_signing_key, &fresh_msg, FRESHNESS_MLDSA_CONTEXT)?;
     Ok(SignedCatalogEnvelope {
         catalog_json,
         signature_ed25519,
         key_id,
         signature_ml_dsa_87,
         pqc_key_id,
+        freshness_signature_ed25519,
+        freshness_signature_ml_dsa_87,
     })
 }
 
@@ -254,6 +278,20 @@ pub fn verify_and_decode_with_options(
     let catalog: Catalog = serde_json::from_str(&envelope.catalog_json)?;
     catalog.validate()?;
 
+    // The freshness statement is what devices check; it must match this catalog.
+    let fresh_msg = catalog.freshness_message()?;
+    verify_ed25519_b64(
+        ed_verifying_key,
+        &fresh_msg,
+        &envelope.freshness_signature_ed25519,
+    )?;
+    verify_mldsa87_b64(
+        mldsa_verifying_key,
+        &fresh_msg,
+        FRESHNESS_MLDSA_CONTEXT,
+        &envelope.freshness_signature_ml_dsa_87,
+    )?;
+
     if !allow_expired && now > catalog.expires_at {
         return Err(OffuttError::CatalogExpired {
             expires_at: catalog.expires_at.to_rfc3339(),
@@ -303,7 +341,7 @@ mod tests {
         let env = sign_catalog(&cat, &ed_sk, &pqc_sk, &pqc_pk).unwrap();
         let decoded = verify_and_decode(&env, &ed_vk, &pqc_pk, now + Duration::hours(1)).unwrap();
         assert_eq!(decoded.epoch, 1);
-        assert_eq!(decoded.schema_version, 2);
+        assert_eq!(decoded.schema_version, 3);
 
         // Tamper detection on JSON
         let mut tampered_json = env.clone();
@@ -321,6 +359,22 @@ mod tests {
         let mut tampered_ed = env.clone();
         tampered_ed.signature_ed25519 = "AAAA".into();
         assert!(verify_and_decode(&tampered_ed, &ed_vk, &pqc_pk, now).is_err());
+
+        // Freshness statement: both signatures must verify, and a statement
+        // signed for another epoch/expiry (e.g. replayed from an older catalog) fails.
+        let mut tampered_fresh_ed = env.clone();
+        tampered_fresh_ed.freshness_signature_ed25519 = env.signature_ed25519.clone();
+        assert!(verify_and_decode(&tampered_fresh_ed, &ed_vk, &pqc_pk, now).is_err());
+        let mut tampered_fresh_pqc = env.clone();
+        tampered_fresh_pqc.freshness_signature_ml_dsa_87 = env.signature_ml_dsa_87.clone();
+        assert!(verify_and_decode(&tampered_fresh_pqc, &ed_vk, &pqc_pk, now).is_err());
+        let mut later = cat.clone();
+        later.epoch = 2;
+        let later_env = sign_catalog(&later, &ed_sk, &pqc_sk, &pqc_pk).unwrap();
+        let mut replayed = later_env.clone();
+        replayed.freshness_signature_ed25519 = env.freshness_signature_ed25519.clone();
+        replayed.freshness_signature_ml_dsa_87 = env.freshness_signature_ml_dsa_87.clone();
+        assert!(verify_and_decode(&replayed, &ed_vk, &pqc_pk, now).is_err());
 
         // Anti-freeze expiration enforcement
         let after_expiry = now + Duration::hours(25);

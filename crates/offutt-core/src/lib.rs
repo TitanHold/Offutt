@@ -12,8 +12,8 @@ pub use catalog::{
 };
 pub use error::{OffuttError, Result};
 pub use omaha::{
-    parse_omaha_request, render_omaha_response, resolve_update, OmahaAppOutcome, OmahaAppRequest,
-    OmahaRequest, UpdateDirective,
+    parse_omaha_request, render_omaha_response, resolve_update, FreshnessAttrs, OmahaAppOutcome,
+    OmahaAppRequest, OmahaRequest, UpdateDirective,
 };
 pub use storage::{validate_payload_filename, StorageBackend};
 pub use version::ReleaseVersion;

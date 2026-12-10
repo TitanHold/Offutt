@@ -16,7 +16,7 @@ use axum::{Json, Router};
 use chrono::Utc;
 use offutt_core::catalog::{normalize_channel_name, ReleaseEntry};
 use offutt_core::omaha::{
-    parse_omaha_request, render_omaha_response, resolve_update, OmahaAppOutcome,
+    parse_omaha_request, render_omaha_response, resolve_update, FreshnessAttrs, OmahaAppOutcome,
 };
 use offutt_core::{validate_payload_filename, OffuttError, StorageBackend};
 use serde::Serialize;
@@ -187,7 +187,8 @@ async fn handle_omaha_update(State(state): State<AppState>, body: Bytes) -> Resp
         outcomes.push(outcome);
     }
 
-    match render_omaha_response(&outcomes, now) {
+    let freshness = FreshnessAttrs::from_envelope(&loaded.envelope, &loaded.catalog);
+    match render_omaha_response(&outcomes, Some(&freshness), now) {
         Ok(xml) => Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, "application/xml; charset=utf-8")

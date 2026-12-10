@@ -16,7 +16,7 @@ Offutt implements an Omaha v3-compatible HTTPS update endpoint alongside a TUF-i
 
 ## Cryptographic Trust Chain
 
-Offutt separates online serving from offline release authority using hybrid classical + post-quantum cryptography (`schema_version = 2`):
+Offutt separates online serving from offline release authority using hybrid classical + post-quantum cryptography (`schema_version = 3`):
 
 1. **Hybrid Ed25519 + ML-DSA-87 Catalog Envelope (`SignedCatalogEnvelope`)**:
    - The `Catalog` struct uses deterministic `BTreeMap` fields and is serialized as canonical pretty JSON into `catalog_json`.
@@ -28,9 +28,17 @@ Offutt separates online serving from offline release authority using hybrid clas
    - ChromiumOS `update_engine` requires `MetadataSignatureRsa` (PKCS#1 v1.5 SHA-256 over the first `MetadataSize` bytes of the `CrAU` payload) verified against `/usr/share/update_engine/update-payload-key.pub.pem`.
 3. **Hybrid Ed25519 + ML-DSA-87 Payload Binding & SHA-512 Digests**:
    - Each `PayloadArtifact` records streaming `SHA-256` and `SHA-512` digests (`sha256_hex`/`sha256_b64`, `sha512_hex`/`sha512_b64`).
-   - `payload_signature_ed25519` signs the domain-separated digest `b"offutt-payload-v1:" || SHA256(file) || len_le_u64`.
-   - `payload_signature_ml_dsa_87` signs the domain-separated PQC payload digest under FIPS 204 context `offutt-payload-pqc-v1` (binding `SHA512(file)` and file length) for O(1)-memory streaming verification via `offutt-ctl verify-payload`.
-4. **Anti-Rollback Protection**:
+   - Catalog payloads use **v2 bound signatures**, so a compromised server cannot re-label an old payload as a newer release, another channel, or another board:
+     - `payload_signature_ed25519` signs `b"offutt-payload-v2:" || SHA256(file) || len_le_u64 || fields`.
+     - `payload_signature_ml_dsa_87` signs `b"offutt-payload-pqc-v2:" || SHA256(file) || SHA512(file) || len_le_u64 || fields` under FIPS 204 context `offutt-payload-pqc-v2`.
+     - `fields` is, in order, `app_id`, `board`, `channel`, `version`, `source_version`, each encoded as `len_le_u16 || utf8` (at most 255 bytes). Canonical forms: `app_id` upper-case with braces, `board` lower-case, `channel` lower-case without the `-channel` suffix, `source_version` empty for full payloads.
+   - `offutt-ctl sign-payload` still produces **v1** detached signatures (`b"offutt-payload-v1:" || SHA256(file) || len_le_u64`, and context `offutt-payload-pqc-v1` over SHA-512) for artifacts that are not served over Omaha, such as signed disk images.
+4. **Offline-Signed Freshness Statement (anti-freeze)**:
+   - The envelope also carries `freshness_signature_ed25519` and `freshness_signature_ml_dsa_87` (FIPS 204 context `offutt-freshness-v1`) over `b"offutt-freshness-v1:" || field(app_id) || field(board) || epoch_le_u64 || expires_at_unix_le_i64`, signed offline with the catalog keys.
+   - Every `<updatecheck>`, including `status="noupdate"`, carries `OffuttEpoch`, `OffuttExpires` (Unix seconds), `OffuttFreshnessEd25519` and `OffuttFreshnessMlDsa87`. TitaniumOS `update_engine` verifies both signatures, requires `OffuttExpires` to be in the future, and requires `OffuttEpoch` to be at least the highest epoch it has seen.
+   - Limit: a network attacker can still block update checks entirely. The device cannot tell that apart from being offline; freshness only stops a server from replaying old "no update" answers or old catalogs once they expire.
+   - `offutt-ctl refresh-catalog` re-signs the catalog with `epoch + 1` and a new expiry without changing releases.
+5. **Anti-Rollback Protection**:
    - `resolve_update` refuses to serve any target release below `channel.min_allowed_version`, never proposes a version `<= client_version`, and skips delta payloads sourced below `min_allowed_version`.
 
 ## Omaha v3 Request (`POST /service/update2`)
@@ -53,7 +61,7 @@ When an update is available, `<action>` includes both ChromiumOS `update_engine`
 <response protocol="3.0" server="offutt">
   <daystart elapsed_days="7278" elapsed_seconds="43200"/>
   <app appid="{717A4105-A3D6-46E2-9E41-717A41050001}" status="ok">
-    <updatecheck status="ok">
+    <updatecheck status="ok" OffuttEpoch="42" OffuttExpires="1765497600" OffuttFreshnessEd25519="..." OffuttFreshnessMlDsa87="...">
       <urls>
         <url codebase="https://offutt.ca/payloads/"/>
       </urls>
