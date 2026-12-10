@@ -387,7 +387,45 @@ fn rollout_bucket(version: &str, cohort: &str) -> u8 {
     digest[0] % 100
 }
 
-pub fn render_omaha_response(outcomes: &[OmahaAppOutcome], now: DateTime<Utc>) -> Result<String> {
+/// Offline-signed freshness statement attached to every `<updatecheck>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FreshnessAttrs {
+    pub epoch: u64,
+    pub expires_at_unix: i64,
+    pub signature_ed25519: String,
+    pub signature_ml_dsa_87: String,
+}
+
+impl FreshnessAttrs {
+    pub fn from_envelope(
+        envelope: &crate::catalog::SignedCatalogEnvelope,
+        catalog: &crate::catalog::Catalog,
+    ) -> Self {
+        Self {
+            epoch: catalog.epoch,
+            expires_at_unix: catalog.expires_at.timestamp(),
+            signature_ed25519: envelope.freshness_signature_ed25519.clone(),
+            signature_ml_dsa_87: envelope.freshness_signature_ml_dsa_87.clone(),
+        }
+    }
+
+    fn push_to(&self, el: &mut BytesStart<'_>, epoch: &str, expires: &str) {
+        el.push_attribute(("OffuttEpoch", epoch));
+        el.push_attribute(("OffuttExpires", expires));
+        el.push_attribute(("OffuttFreshnessEd25519", self.signature_ed25519.as_str()));
+        el.push_attribute(("OffuttFreshnessMlDsa87", self.signature_ml_dsa_87.as_str()));
+    }
+}
+
+pub fn render_omaha_response(
+    outcomes: &[OmahaAppOutcome],
+    freshness: Option<&FreshnessAttrs>,
+    now: DateTime<Utc>,
+) -> Result<String> {
+    let fresh_epoch = freshness.map(|f| f.epoch.to_string()).unwrap_or_default();
+    let fresh_expires = freshness
+        .map(|f| f.expires_at_unix.to_string())
+        .unwrap_or_default();
     let mut writer = Writer::new(Cursor::new(Vec::new()));
     writer.write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), None)))?;
 
@@ -426,6 +464,9 @@ pub fn render_omaha_response(outcomes: &[OmahaAppOutcome], now: DateTime<Utc>) -
 
                 let mut uc = BytesStart::new("updatecheck");
                 uc.push_attribute(("status", "noupdate"));
+                if let Some(f) = freshness {
+                    f.push_to(&mut uc, &fresh_epoch, &fresh_expires);
+                }
                 writer.write_event(Event::Empty(uc))?;
 
                 writer.write_event(Event::End(BytesEnd::new("app")))?;
@@ -438,6 +479,9 @@ pub fn render_omaha_response(outcomes: &[OmahaAppOutcome], now: DateTime<Utc>) -
 
                 let mut uc = BytesStart::new("updatecheck");
                 uc.push_attribute(("status", "ok"));
+                if let Some(f) = freshness {
+                    f.push_to(&mut uc, &fresh_epoch, &fresh_expires);
+                }
                 writer.write_event(Event::Start(uc))?;
 
                 writer.write_event(Event::Start(BytesStart::new("urls")))?;
@@ -632,7 +676,8 @@ mod tests {
                 assert!(dir.payload.is_delta);
                 assert_eq!(dir.target_version, "2026.12.05.0");
                 let xml =
-                    render_omaha_response(&[OmahaAppOutcome::UpdateAvailable(dir)], now).unwrap();
+                    render_omaha_response(&[OmahaAppOutcome::UpdateAvailable(dir)], None, now)
+                        .unwrap();
                 assert!(xml.contains("IsDeltaPayload=\"true\""));
                 assert!(xml.contains("MetadataSignatureRsa=\"RSASIG_DELTA\""));
                 // <package hash_sha256> is hex (update_engine HexStringToBytes);

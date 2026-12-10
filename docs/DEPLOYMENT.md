@@ -53,6 +53,37 @@ offutt-ctl verify-catalog \
 offutt-ctl inspect --catalog ./catalog.json
 ```
 
+`publish` signs each payload with **v2 bound signatures** that cover the catalog's app ID and board, the channel, the target version and (for deltas) the source version. To check a published payload against the identity a device will verify, pass the same channel and version to `verify-payload`:
+
+```bash
+offutt-ctl verify-payload \
+  --file /var/lib/offutt/payloads/titaniumos-2026.12.05.0-full.bin \
+  --rsa-pubkey ./offutt-keys/update-payload-key.pub.pem \
+  --ed25519-pubkey ./offutt-keys/offutt-ed25519.pub \
+  --mldsa87-pubkey ./offutt-keys/offutt-mldsa87.pub \
+  --metadata-sig '<metadata_signature_rsa>' \
+  --payload-sig '<payload_signature_ed25519>' \
+  --mldsa87-sig '<payload_signature_ml_dsa_87>' \
+  --channel stable --version 2026.12.05.0
+```
+
+Without `--channel`/`--version`, `verify-payload` checks the v1 detached signatures that `sign-payload` produces (for example the signed disk image).
+
+### Keeping the catalog fresh
+
+Devices refuse any Omaha response whose offline-signed freshness statement has expired, so the catalog must be re-signed before `expires_at` even when there is no new release. On the offline signing host:
+
+```bash
+offutt-ctl refresh-catalog \
+  --catalog ./catalog.json \
+  --ed25519-key ./offutt-keys/offutt-ed25519.key \
+  --mldsa87-key ./offutt-keys/offutt-mldsa87.key \
+  --mldsa87-pubkey ./offutt-keys/offutt-mldsa87.pub \
+  --ttl-hours 168
+```
+
+This bumps `epoch` by one and sets a new `expires_at`, then push `catalog.json` and send `SIGHUP` as usual. Refresh well before expiry (for a 168-hour TTL, every 3 to 5 days) so devices never see an expired statement.
+
 ## 3. Running `offutt-server`
 
 Copy `config/offutt.example.toml` to `/etc/offutt/offutt.toml`, ensure both `ed25519_pubkey_path` and `ml_dsa_87_pubkey_path` point to `/etc/offutt/offutt-ed25519.pub` and `/etc/offutt/offutt-mldsa87.pub`, configure `[storage]`, and run:

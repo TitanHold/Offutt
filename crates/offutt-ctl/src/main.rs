@@ -16,7 +16,11 @@ use offutt_core::crypto::{
     load_mldsa87_public_key, load_rsa_private_key, load_rsa_public_key, save_ed25519_keys,
     save_mldsa87_keys, save_rsa_keys, sha256_file, sha256_prefix, sign_payload_ed25519,
     sign_payload_mldsa87, sign_rsa_sha256_digest_b64, verify_payload_ed25519,
-    verify_payload_mldsa87, verify_rsa_sha256_digest_b64,
+    verify_payload_mldsa87, verify_rsa_sha256_digest_b64, PayloadBinding,
+};
+use offutt_core::crypto::{
+    sign_bound_payload_ed25519, sign_bound_payload_mldsa87, verify_bound_payload_ed25519,
+    verify_bound_payload_mldsa87,
 };
 use offutt_core::{validate_payload_filename, ReleaseVersion};
 use rsa::pkcs8::{EncodePublicKey, LineEnding};
@@ -149,6 +153,37 @@ enum Commands {
         expected_sha256: Option<String>,
         #[arg(long)]
         expected_sha512: Option<String>,
+        /// Verify the v2 signatures that bind the payload to this channel
+        /// (as served over Omaha). Requires --version. Without it, the v1
+        /// unbound signatures from `sign-payload` are verified.
+        #[arg(long)]
+        channel: Option<String>,
+        /// Target version the v2 signatures are bound to (with --channel).
+        #[arg(long)]
+        version: Option<String>,
+        /// Source version for a delta payload (with --channel/--version).
+        #[arg(long)]
+        delta_from: Option<String>,
+        #[arg(long, default_value = DEFAULT_APP_ID)]
+        app_id: String,
+        #[arg(long, default_value = DEFAULT_BOARD)]
+        board: String,
+    },
+
+    /// Re-sign the catalog with a new expiry and epoch+1 (no release changes).
+    /// Run on the offline signing host before `expires_at`, so devices keep
+    /// receiving a fresh, offline-signed freshness statement.
+    RefreshCatalog {
+        #[arg(long)]
+        catalog: PathBuf,
+        #[arg(long)]
+        ed25519_key: PathBuf,
+        #[arg(long)]
+        mldsa87_key: PathBuf,
+        #[arg(long)]
+        mldsa87_pubkey: PathBuf,
+        #[arg(long, default_value_t = 168)]
+        ttl_hours: i64,
     },
 
     /// Inspect channels, versions, and payload artifacts in a catalog file.
@@ -256,6 +291,11 @@ fn main() -> Result<()> {
             metadata_size,
             expected_sha256,
             expected_sha512,
+            channel,
+            version,
+            delta_from,
+            app_id,
+            board,
         } => cmd_verify_payload(VerifyPayloadArgs {
             file,
             rsa_pubkey,
@@ -267,7 +307,25 @@ fn main() -> Result<()> {
             metadata_size,
             expected_sha256,
             expected_sha512,
+            channel,
+            version,
+            delta_from,
+            app_id,
+            board,
         }),
+        Commands::RefreshCatalog {
+            catalog,
+            ed25519_key,
+            mldsa87_key,
+            mldsa87_pubkey,
+            ttl_hours,
+        } => cmd_refresh_catalog(
+            &catalog,
+            &ed25519_key,
+            &mldsa87_key,
+            &mldsa87_pubkey,
+            ttl_hours,
+        ),
         Commands::Inspect { catalog } => cmd_inspect(&catalog),
     }
 }
@@ -432,8 +490,18 @@ fn cmd_publish(args: PublishArgs) -> Result<()> {
     let eff_meta_size = resolve_metadata_size(&args.file, args.metadata_size, false)?;
     let meta_digest = sha256_prefix(&args.file, eff_meta_size)?;
     let metadata_signature_rsa = sign_rsa_sha256_digest_b64(&rsa_key, &meta_digest)?;
-    let payload_signature_ed25519 = sign_payload_ed25519(&ed_key, &digest);
-    let payload_signature_ml_dsa_87 = sign_payload_mldsa87(&pqc_sk, &digest)?;
+    // v2: bind the signatures to the catalog's app ID and board, the channel,
+    // the target version and (for deltas) the source version, so a compromised
+    // server cannot re-label an old payload as a newer release.
+    let binding = PayloadBinding::new(
+        &catalog.app_id,
+        &catalog.board,
+        &channel_name,
+        &args.version,
+        args.delta_from.as_deref(),
+    );
+    let payload_signature_ed25519 = sign_bound_payload_ed25519(&ed_key, &digest, &binding)?;
+    let payload_signature_ml_dsa_87 = sign_bound_payload_mldsa87(&pqc_sk, &digest, &binding)?;
 
     let artifact = PayloadArtifact {
         filename: filename.clone(),
@@ -572,6 +640,11 @@ struct VerifyPayloadArgs {
     metadata_size: Option<u64>,
     expected_sha256: Option<String>,
     expected_sha512: Option<String>,
+    channel: Option<String>,
+    version: Option<String>,
+    delta_from: Option<String>,
+    app_id: String,
+    board: String,
 }
 
 fn cmd_verify_payload(args: VerifyPayloadArgs) -> Result<()> {
@@ -611,8 +684,30 @@ fn cmd_verify_payload(args: VerifyPayloadArgs) -> Result<()> {
     let eff_meta_size = resolve_metadata_size(&args.file, args.metadata_size, true)?;
     let meta_digest = sha256_prefix(&args.file, eff_meta_size)?;
     verify_rsa_sha256_digest_b64(&rsa_pk, &meta_digest, &args.metadata_sig)?;
-    verify_payload_ed25519(&ed_vk, &digest, &args.payload_sig)?;
-    verify_payload_mldsa87(&pqc_pk, &digest, &args.mldsa87_sig)?;
+    match (&args.channel, &args.version) {
+        (Some(channel), Some(version)) => {
+            ReleaseVersion::parse(version)?;
+            let binding = PayloadBinding::new(
+                &args.app_id,
+                &args.board,
+                channel,
+                version,
+                args.delta_from.as_deref(),
+            );
+            verify_bound_payload_ed25519(&ed_vk, &digest, &binding, &args.payload_sig)
+                .context("v2 Ed25519 payload signature (bound to app/board/channel/version)")?;
+            verify_bound_payload_mldsa87(&pqc_pk, &digest, &binding, &args.mldsa87_sig)
+                .context("v2 ML-DSA-87 payload signature (bound to app/board/channel/version)")?;
+        }
+        (None, None) => {
+            if args.delta_from.is_some() {
+                bail!("--delta-from requires --channel and --version");
+            }
+            verify_payload_ed25519(&ed_vk, &digest, &args.payload_sig)?;
+            verify_payload_mldsa87(&pqc_pk, &digest, &args.mldsa87_sig)?;
+        }
+        _ => bail!("--channel and --version must be given together"),
+    }
 
     println!(
         "Payload OK: file={} size={} sha256={} sha512={} metadata_rsa=valid payload_ed25519=valid payload_mldsa87=valid",
@@ -721,6 +816,46 @@ fn copy_atomic(src: &Path, dst: &Path) -> Result<()> {
     writer.sync_all()?;
     drop(writer);
     fs::rename(&tmp_path, dst)?;
+    Ok(())
+}
+
+fn cmd_refresh_catalog(
+    catalog_path: &Path,
+    ed25519_key: &Path,
+    mldsa87_key: &Path,
+    mldsa87_pubkey: &Path,
+    ttl_hours: i64,
+) -> Result<()> {
+    if ttl_hours <= 0 {
+        bail!("--ttl-hours must be positive");
+    }
+    let ed_key = load_ed25519_signing_key(ed25519_key)?;
+    let ed_vk = ed_key.verifying_key();
+    let pqc_sk = load_mldsa87_private_key(mldsa87_key)?;
+    let pqc_pk = load_mldsa87_public_key(mldsa87_pubkey)?;
+
+    let raw_env = fs::read_to_string(catalog_path)
+        .with_context(|| format!("failed to read catalog '{}'", catalog_path.display()))?;
+    let envelope: SignedCatalogEnvelope = serde_json::from_str(&raw_env)?;
+    let now = Utc::now();
+    let mut catalog = verify_and_decode_with_options(&envelope, &ed_vk, &pqc_pk, now, true)
+        .context("existing catalog failed hybrid Ed25519 + ML-DSA-87 verification")?;
+
+    catalog.epoch = catalog
+        .epoch
+        .checked_add(1)
+        .context("catalog epoch overflow")?;
+    catalog.generated_at = now;
+    catalog.expires_at = now + Duration::hours(ttl_hours);
+
+    let updated = sign_catalog(&catalog, &ed_key, &pqc_sk, &pqc_pk)?;
+    write_json_atomic(catalog_path, &updated)?;
+    println!(
+        "Refreshed catalog {} (new epoch: {}, expires: {})",
+        catalog_path.display(),
+        catalog.epoch,
+        catalog.expires_at.to_rfc3339()
+    );
     Ok(())
 }
 

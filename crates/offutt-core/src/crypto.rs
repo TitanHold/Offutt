@@ -20,6 +20,11 @@ const PAYLOAD_SIG_DOMAIN: &[u8] = b"offutt-payload-v1:";
 const PAYLOAD_PQC_SIG_DOMAIN: &[u8] = b"offutt-payload-pqc-v1:";
 pub const CATALOG_MLDSA_CONTEXT: &[u8] = b"offutt-catalog-v2";
 pub const PAYLOAD_MLDSA_CONTEXT: &[u8] = b"offutt-payload-pqc-v1";
+const BOUND_PAYLOAD_SIG_DOMAIN: &[u8] = b"offutt-payload-v2:";
+const BOUND_PAYLOAD_PQC_SIG_DOMAIN: &[u8] = b"offutt-payload-pqc-v2:";
+pub const BOUND_PAYLOAD_MLDSA_CONTEXT: &[u8] = b"offutt-payload-pqc-v2";
+const FRESHNESS_SIG_DOMAIN: &[u8] = b"offutt-freshness-v1:";
+pub const FRESHNESS_MLDSA_CONTEXT: &[u8] = b"offutt-freshness-v1";
 
 const MLDSA87_PRIV_BEGIN: &str = "-----BEGIN OFFUTT ML-DSA-87 PRIVATE KEY-----";
 const MLDSA87_PRIV_END: &str = "-----END OFFUTT ML-DSA-87 PRIVATE KEY-----";
@@ -414,6 +419,155 @@ pub fn verify_payload_mldsa87(
     verify_mldsa87_b64(public_key, &msg, PAYLOAD_MLDSA_CONTEXT, signature_b64)
 }
 
+// --- v2 bound payload signatures (Omaha payloads served to update_engine) ---
+//
+// v1 payload signatures (above) only cover (sha256, [sha512,] size), so a
+// compromised server could re-label an old, validly signed payload as a newer
+// version. v2 also binds the canonical app ID, board, channel, target version
+// and (for deltas) source version. TitaniumOS patch 0002 rebuilds this exact
+// message from the device's own identity, so it must stay byte-identical with
+// `OffuttBoundPayloadMessage` in update_engine.
+
+/// Canonical identity a v2 payload signature is bound to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PayloadBinding {
+    pub app_id: String,
+    pub board: String,
+    pub channel: String,
+    pub version: String,
+    /// Source version for delta payloads; empty for full payloads.
+    pub source_version: String,
+}
+
+impl PayloadBinding {
+    /// Builds a binding with canonical encodings: app ID upper-cased, board
+    /// lower-cased, channel lower-cased with any `-channel` suffix removed.
+    pub fn new(
+        app_id: &str,
+        board: &str,
+        channel: &str,
+        version: &str,
+        source_version: Option<&str>,
+    ) -> Self {
+        Self {
+            app_id: app_id.trim().to_ascii_uppercase(),
+            board: board.trim().to_ascii_lowercase(),
+            channel: crate::catalog::normalize_channel_name(channel),
+            version: version.trim().to_string(),
+            source_version: source_version.unwrap_or("").trim().to_string(),
+        }
+    }
+}
+
+/// Appends `len_le_u16 || bytes`. Fields are capped at 255 bytes.
+fn push_field(msg: &mut Vec<u8>, field: &str) -> Result<()> {
+    let bytes = field.as_bytes();
+    if bytes.len() > 255 {
+        return Err(OffuttError::Crypto(format!(
+            "signed field too long ({} bytes, max 255)",
+            bytes.len()
+        )));
+    }
+    msg.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+    msg.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn push_binding(msg: &mut Vec<u8>, binding: &PayloadBinding) -> Result<()> {
+    push_field(msg, &binding.app_id)?;
+    push_field(msg, &binding.board)?;
+    push_field(msg, &binding.channel)?;
+    push_field(msg, &binding.version)?;
+    push_field(msg, &binding.source_version)
+}
+
+/// `"offutt-payload-v2:" || sha256(32) || size_le(8) || fields`
+pub fn bound_payload_signing_message(
+    digest: &FileDigest,
+    binding: &PayloadBinding,
+) -> Result<Vec<u8>> {
+    let mut msg = Vec::with_capacity(BOUND_PAYLOAD_SIG_DOMAIN.len() + 32 + 8 + 128);
+    msg.extend_from_slice(BOUND_PAYLOAD_SIG_DOMAIN);
+    msg.extend_from_slice(&digest.sha256_bytes);
+    msg.extend_from_slice(&digest.size.to_le_bytes());
+    push_binding(&mut msg, binding)?;
+    Ok(msg)
+}
+
+/// `"offutt-payload-pqc-v2:" || sha256(32) || sha512(64) || size_le(8) || fields`
+pub fn bound_payload_pqc_signing_message(
+    digest: &FileDigest,
+    binding: &PayloadBinding,
+) -> Result<Vec<u8>> {
+    let mut msg = Vec::with_capacity(BOUND_PAYLOAD_PQC_SIG_DOMAIN.len() + 32 + 64 + 8 + 128);
+    msg.extend_from_slice(BOUND_PAYLOAD_PQC_SIG_DOMAIN);
+    msg.extend_from_slice(&digest.sha256_bytes);
+    msg.extend_from_slice(&digest.sha512_bytes);
+    msg.extend_from_slice(&digest.size.to_le_bytes());
+    push_binding(&mut msg, binding)?;
+    Ok(msg)
+}
+
+pub fn sign_bound_payload_ed25519(
+    signing_key: &SigningKey,
+    digest: &FileDigest,
+    binding: &PayloadBinding,
+) -> Result<String> {
+    let msg = bound_payload_signing_message(digest, binding)?;
+    Ok(sign_ed25519_b64(signing_key, &msg))
+}
+
+pub fn verify_bound_payload_ed25519(
+    verifying_key: &VerifyingKey,
+    digest: &FileDigest,
+    binding: &PayloadBinding,
+    signature_b64: &str,
+) -> Result<()> {
+    let msg = bound_payload_signing_message(digest, binding)?;
+    verify_ed25519_b64(verifying_key, &msg, signature_b64)
+}
+
+pub fn sign_bound_payload_mldsa87(
+    private_key: &ml_dsa_87::PrivateKey,
+    digest: &FileDigest,
+    binding: &PayloadBinding,
+) -> Result<String> {
+    let msg = bound_payload_pqc_signing_message(digest, binding)?;
+    sign_mldsa87_b64(private_key, &msg, BOUND_PAYLOAD_MLDSA_CONTEXT)
+}
+
+pub fn verify_bound_payload_mldsa87(
+    public_key: &ml_dsa_87::PublicKey,
+    digest: &FileDigest,
+    binding: &PayloadBinding,
+    signature_b64: &str,
+) -> Result<()> {
+    let msg = bound_payload_pqc_signing_message(digest, binding)?;
+    verify_mldsa87_b64(public_key, &msg, BOUND_PAYLOAD_MLDSA_CONTEXT, signature_b64)
+}
+
+// --- Offline-signed freshness statement (anti-freeze) ---
+//
+// Signed offline together with the catalog and attached to every Omaha
+// <updatecheck>, including "noupdate", so update_engine can refuse stale or
+// replayed responses without trusting the online server.
+
+/// `"offutt-freshness-v1:" || field(app_id) || field(board) || epoch_le(8) || expires_unix_le(8)`
+pub fn freshness_message(
+    app_id: &str,
+    board: &str,
+    epoch: u64,
+    expires_at_unix: i64,
+) -> Result<Vec<u8>> {
+    let mut msg = Vec::with_capacity(FRESHNESS_SIG_DOMAIN.len() + 96);
+    msg.extend_from_slice(FRESHNESS_SIG_DOMAIN);
+    push_field(&mut msg, &app_id.trim().to_ascii_uppercase())?;
+    push_field(&mut msg, &board.trim().to_ascii_lowercase())?;
+    msg.extend_from_slice(&epoch.to_le_bytes());
+    msg.extend_from_slice(&expires_at_unix.to_le_bytes());
+    Ok(msg)
+}
+
 fn encode_armored_pem(begin: &str, end: &str, bytes: &[u8]) -> String {
     let b64 = BASE64.encode(bytes);
     let mut out = String::with_capacity(begin.len() + end.len() + b64.len() + b64.len() / 64 + 8);
@@ -515,6 +669,89 @@ mod tests {
         assert!(verify_mldsa87_b64(&loaded_pk, msg, PAYLOAD_MLDSA_CONTEXT, &sig).is_err());
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn bound_payload_signatures_reject_relabelled_identity() {
+        let (ed_sk, ed_vk) = generate_ed25519_keypair();
+        let (pqc_pk, pqc_sk) = ml_dsa_87::try_keygen().unwrap();
+        let digest = FileDigest {
+            sha256_bytes: [7u8; 32],
+            sha512_bytes: [9u8; 64],
+            sha256_hex: String::new(),
+            sha256_b64: String::new(),
+            sha512_hex: String::new(),
+            sha512_b64: String::new(),
+            size: 4096,
+        };
+        let binding = PayloadBinding::new(
+            "{717a4105-a3d6-46e2-9e41-717a41050001}",
+            "AMD64-Titanium",
+            "Alpha-Channel",
+            "2026.12.10.1",
+            None,
+        );
+        assert_eq!(binding.app_id, "{717A4105-A3D6-46E2-9E41-717A41050001}");
+        assert_eq!(binding.board, "amd64-titanium");
+        assert_eq!(binding.channel, "alpha");
+
+        let ed_sig = sign_bound_payload_ed25519(&ed_sk, &digest, &binding).unwrap();
+        let ml_sig = sign_bound_payload_mldsa87(&pqc_sk, &digest, &binding).unwrap();
+        verify_bound_payload_ed25519(&ed_vk, &digest, &binding, &ed_sig).unwrap();
+        verify_bound_payload_mldsa87(&pqc_pk, &digest, &binding, &ml_sig).unwrap();
+
+        // Re-labelling any bound field must break both signatures.
+        let relabels = [
+            PayloadBinding {
+                version: "2099.01.01.1".into(),
+                ..binding.clone()
+            },
+            PayloadBinding {
+                channel: "stable".into(),
+                ..binding.clone()
+            },
+            PayloadBinding {
+                board: "amd64-generic".into(),
+                ..binding.clone()
+            },
+            PayloadBinding {
+                app_id: "{00000000-0000-0000-0000-000000000000}".into(),
+                ..binding.clone()
+            },
+            PayloadBinding {
+                source_version: "2026.12.09.1".into(),
+                ..binding.clone()
+            },
+        ];
+        for other in &relabels {
+            assert!(verify_bound_payload_ed25519(&ed_vk, &digest, other, &ed_sig).is_err());
+            assert!(verify_bound_payload_mldsa87(&pqc_pk, &digest, other, &ml_sig).is_err());
+        }
+
+        // v1 (unbound) signatures never verify as v2 and vice versa.
+        let v1 = sign_payload_ed25519(&ed_sk, &digest);
+        assert!(verify_bound_payload_ed25519(&ed_vk, &digest, &binding, &v1).is_err());
+        assert!(verify_payload_ed25519(&ed_vk, &digest, &ed_sig).is_err());
+
+        // Field length cap.
+        let long = PayloadBinding {
+            version: "9".repeat(256),
+            ..binding.clone()
+        };
+        assert!(bound_payload_signing_message(&digest, &long).is_err());
+    }
+
+    #[test]
+    fn freshness_message_layout_is_stable() {
+        let msg = freshness_message("{abc}", "AMD64-Titanium", 7, 1_800_000_000).unwrap();
+        let mut expected = b"offutt-freshness-v1:".to_vec();
+        expected.extend_from_slice(&5u16.to_le_bytes());
+        expected.extend_from_slice(b"{ABC}");
+        expected.extend_from_slice(&14u16.to_le_bytes());
+        expected.extend_from_slice(b"amd64-titanium");
+        expected.extend_from_slice(&7u64.to_le_bytes());
+        expected.extend_from_slice(&1_800_000_000i64.to_le_bytes());
+        assert_eq!(msg, expected);
     }
 
     #[test]

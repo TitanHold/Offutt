@@ -179,8 +179,8 @@ fn keygen_publish_verify_roundtrip_and_failure_paths() {
         .unwrap()
         .to_string();
 
-    let verify = |file: &Path| {
-        run(&[
+    let verify = |file: &Path, binding: &[&str]| {
+        let mut args = vec![
             "verify-payload",
             "--file",
             s(file),
@@ -196,9 +196,12 @@ fn keygen_publish_verify_roundtrip_and_failure_paths() {
             &ed_sig,
             "--mldsa87-sig",
             &ml_sig,
-        ])
+        ];
+        args.extend_from_slice(binding);
+        run(&args)
     };
-    let good = verify(&storage.join(&payload_name));
+    let bound = ["--channel", "alpha", "--version", VERSION];
+    let good = verify(&storage.join(&payload_name), &bound);
     assert!(
         good.status.success(),
         "verify-payload failed: {}",
@@ -211,5 +214,55 @@ fn keygen_publish_verify_roundtrip_and_failure_paths() {
     tampered[last] ^= 0x01;
     let tampered_path = root.join("tampered.bin");
     fs::write(&tampered_path, tampered).unwrap();
-    assert!(!verify(&tampered_path).status.success());
+    assert!(!verify(&tampered_path, &bound).status.success());
+
+    // Published signatures are v2 (bound): they must not verify as unbound v1
+    // signatures, nor under a different channel or version.
+    let stored = storage.join(&payload_name);
+    assert!(!verify(&stored, &[]).status.success());
+    assert!(
+        !verify(&stored, &["--channel", "stable", "--version", VERSION])
+            .status
+            .success()
+    );
+    assert!(!verify(
+        &stored,
+        &["--channel", "alpha", "--version", "2099.01.01.0"]
+    )
+    .status
+    .success());
+    assert!(!verify(&stored, &["--channel", "alpha"]).status.success());
+
+    // refresh-catalog bumps the epoch and keeps the catalog verifiable.
+    let epoch_of = |path: &Path| {
+        let env: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        let inner: serde_json::Value =
+            serde_json::from_str(env["catalog_json"].as_str().unwrap()).unwrap();
+        inner["epoch"].as_u64().unwrap()
+    };
+    let before = epoch_of(&catalog);
+    ok(&[
+        "refresh-catalog",
+        "--catalog",
+        s(&catalog),
+        "--ed25519-key",
+        s(&ed_key),
+        "--mldsa87-key",
+        s(&ml_key),
+        "--mldsa87-pubkey",
+        s(&ml_pub),
+        "--ttl-hours",
+        "24",
+    ]);
+    assert_eq!(epoch_of(&catalog), before + 1);
+    ok(&[
+        "verify-catalog",
+        "--catalog",
+        s(&catalog),
+        "--pubkey",
+        s(&ed_pub),
+        "--mldsa87-pubkey",
+        s(&ml_pub),
+    ]);
 }

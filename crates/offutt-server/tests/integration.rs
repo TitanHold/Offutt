@@ -13,7 +13,8 @@ use offutt_core::catalog::{
 };
 use offutt_core::crypto::{
     generate_ed25519_keypair, generate_mldsa87_keypair, generate_rsa_keypair, sha256_file,
-    sha256_prefix, sign_payload_ed25519, sign_payload_mldsa87, sign_rsa_sha256_digest_b64,
+    sha256_prefix, sign_bound_payload_ed25519, sign_bound_payload_mldsa87,
+    sign_rsa_sha256_digest_b64, PayloadBinding,
 };
 use offutt_core::StorageBackend;
 use offutt_server::state::LoadedCatalog;
@@ -55,6 +56,13 @@ fn build_fixture(expired: bool) -> TestFixture {
         f.write_all(full_bytes).unwrap();
     }
     let full_digest = sha256_file(&full_path).unwrap();
+    let full_binding = PayloadBinding::new(
+        DEFAULT_APP_ID,
+        DEFAULT_BOARD,
+        "stable",
+        "2026.12.05.0",
+        None,
+    );
     let full_meta_digest = sha256_prefix(&full_path, 16).unwrap();
     let full_artifact = PayloadArtifact {
         filename: full_name.into(),
@@ -65,8 +73,14 @@ fn build_fixture(expired: bool) -> TestFixture {
         sha512_hex: full_digest.sha512_hex.clone(),
         metadata_size: 16,
         metadata_signature_rsa: sign_rsa_sha256_digest_b64(&rsa_sk, &full_meta_digest).unwrap(),
-        payload_signature_ed25519: sign_payload_ed25519(&ed_sk, &full_digest),
-        payload_signature_ml_dsa_87: sign_payload_mldsa87(&pqc_sk, &full_digest).unwrap(),
+        payload_signature_ed25519: sign_bound_payload_ed25519(&ed_sk, &full_digest, &full_binding)
+            .unwrap(),
+        payload_signature_ml_dsa_87: sign_bound_payload_mldsa87(
+            &pqc_sk,
+            &full_digest,
+            &full_binding,
+        )
+        .unwrap(),
         is_delta: false,
         source_version: None,
     };
@@ -79,6 +93,13 @@ fn build_fixture(expired: bool) -> TestFixture {
         f.write_all(delta_bytes).unwrap();
     }
     let delta_digest = sha256_file(&delta_path).unwrap();
+    let delta_binding = PayloadBinding::new(
+        DEFAULT_APP_ID,
+        DEFAULT_BOARD,
+        "stable",
+        "2026.12.05.0",
+        Some("2026.12.04.0"),
+    );
     let delta_meta_digest = sha256_prefix(&delta_path, 12).unwrap();
     let delta_artifact = PayloadArtifact {
         filename: delta_name.into(),
@@ -89,8 +110,18 @@ fn build_fixture(expired: bool) -> TestFixture {
         sha512_hex: delta_digest.sha512_hex.clone(),
         metadata_size: 12,
         metadata_signature_rsa: sign_rsa_sha256_digest_b64(&rsa_sk, &delta_meta_digest).unwrap(),
-        payload_signature_ed25519: sign_payload_ed25519(&ed_sk, &delta_digest),
-        payload_signature_ml_dsa_87: sign_payload_mldsa87(&pqc_sk, &delta_digest).unwrap(),
+        payload_signature_ed25519: sign_bound_payload_ed25519(
+            &ed_sk,
+            &delta_digest,
+            &delta_binding,
+        )
+        .unwrap(),
+        payload_signature_ml_dsa_87: sign_bound_payload_mldsa87(
+            &pqc_sk,
+            &delta_digest,
+            &delta_binding,
+        )
+        .unwrap(),
         is_delta: true,
         source_version: Some("2026.12.04.0".into()),
     };
@@ -230,6 +261,7 @@ async fn omaha_serves_delta_full_noupdate_and_security_headers() {
     assert!(body.contains("OffuttSignatureMlDsa87="));
     assert!(body.contains("titaniumos-2026.12.04.0-to-2026.12.05.0-delta.bin"));
     assert!(body.contains("https://offutt.ca/payloads/"));
+    assert!(body.contains("OffuttFreshnessMlDsa87=\""));
     // update_engine decodes <package hash_sha256> with base::HexStringToBytes,
     // so it must be exactly 64 lowercase hex characters (not Base64).
     let hash_attr = body
@@ -294,6 +326,16 @@ async fn omaha_serves_delta_full_noupdate_and_security_headers() {
     )
     .unwrap();
     assert!(body.contains("status=\"noupdate\""));
+    // Every <updatecheck>, including noupdate, carries the offline-signed
+    // freshness statement so a frozen server can't hide newer releases forever.
+    for attr in [
+        "OffuttEpoch=\"",
+        "OffuttExpires=\"",
+        "OffuttFreshnessEd25519=\"",
+        "OffuttFreshnessMlDsa87=\"",
+    ] {
+        assert!(body.contains(attr), "noupdate missing {attr}: {body}");
+    }
 
     // 4. Unknown appid
     let unknown_req_xml =
