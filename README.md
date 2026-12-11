@@ -1,5 +1,8 @@
 # Offutt
 
+> [!WARNING]
+> **Status: Alpha — Active Development, Not Ready for Public Use.** `Offutt` is in an early Alpha stage and under active development; APIs, interfaces, and formats may change without notice and it is not yet ready for production or public use. Beta builds are planned for Q1 2027.
+
 **Offutt** is the zero-telemetry, Omaha v3-compatible update server and cryptographic release distribution toolkit for **[TitaniumOS](https://github.com/TitanHold/TitaniumOS)** ([titaniumos.org](https://titaniumos.org)).
 
 ## Architecture
