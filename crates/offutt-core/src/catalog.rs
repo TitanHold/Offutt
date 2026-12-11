@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
 use crate::crypto::{
-    ed25519_key_id, freshness_message, mldsa87_key_id, sign_ed25519_b64, sign_mldsa87_b64,
-    verify_ed25519_b64, verify_mldsa87_b64, CATALOG_MLDSA_CONTEXT, FRESHNESS_MLDSA_CONTEXT,
+    ed25519_key_id, freshness_message, mldsa87_key_id, sign_ed25519_b64, sign_mldsa87_b64, verify_ed25519_b64,
+    verify_mldsa87_b64, CATALOG_MLDSA_CONTEXT, FRESHNESS_MLDSA_CONTEXT,
 };
 use crate::error::{OffuttError, Result};
 use crate::version::ReleaseVersion;
@@ -84,12 +84,7 @@ pub struct SignedCatalogEnvelope {
 impl Catalog {
     /// The exact bytes covered by the envelope's freshness signatures.
     pub fn freshness_message(&self) -> Result<Vec<u8>> {
-        freshness_message(
-            &self.app_id,
-            &self.board,
-            self.epoch,
-            self.expires_at.timestamp(),
-        )
+        freshness_message(&self.app_id, &self.board, self.epoch, self.expires_at.timestamp())
     }
 }
 
@@ -199,16 +194,11 @@ pub fn sign_catalog(
     let catalog_json = serde_json::to_string_pretty(catalog)?;
     let signature_ed25519 = sign_ed25519_b64(ed_signing_key, catalog_json.as_bytes());
     let key_id = ed25519_key_id(&ed_signing_key.verifying_key());
-    let signature_ml_dsa_87 = sign_mldsa87_b64(
-        mldsa_signing_key,
-        catalog_json.as_bytes(),
-        CATALOG_MLDSA_CONTEXT,
-    )?;
+    let signature_ml_dsa_87 = sign_mldsa87_b64(mldsa_signing_key, catalog_json.as_bytes(), CATALOG_MLDSA_CONTEXT)?;
     let pqc_key_id = mldsa87_key_id(mldsa_verifying_key);
     let fresh_msg = catalog.freshness_message()?;
     let freshness_signature_ed25519 = sign_ed25519_b64(ed_signing_key, &fresh_msg);
-    let freshness_signature_ml_dsa_87 =
-        sign_mldsa87_b64(mldsa_signing_key, &fresh_msg, FRESHNESS_MLDSA_CONTEXT)?;
+    let freshness_signature_ml_dsa_87 = sign_mldsa87_b64(mldsa_signing_key, &fresh_msg, FRESHNESS_MLDSA_CONTEXT)?;
     Ok(SignedCatalogEnvelope {
         catalog_json,
         signature_ed25519,
@@ -237,11 +227,7 @@ pub fn verify_and_decode_with_options(
     allow_expired: bool,
 ) -> Result<Catalog> {
     let expected_key_id = ed25519_key_id(ed_verifying_key);
-    let key_matches: bool = envelope
-        .key_id
-        .as_bytes()
-        .ct_eq(expected_key_id.as_bytes())
-        .into();
+    let key_matches: bool = envelope.key_id.as_bytes().ct_eq(expected_key_id.as_bytes()).into();
     if !key_matches {
         return Err(OffuttError::InvalidSignature(format!(
             "catalog key_id '{}' does not match Ed25519 verifying key '{}'",
@@ -280,11 +266,7 @@ pub fn verify_and_decode_with_options(
 
     // The freshness statement is what devices check; it must match this catalog.
     let fresh_msg = catalog.freshness_message()?;
-    verify_ed25519_b64(
-        ed_verifying_key,
-        &fresh_msg,
-        &envelope.freshness_signature_ed25519,
-    )?;
+    verify_ed25519_b64(ed_verifying_key, &fresh_msg, &envelope.freshness_signature_ed25519)?;
     verify_mldsa87_b64(
         mldsa_verifying_key,
         &fresh_msg,
@@ -345,9 +327,7 @@ mod tests {
 
         // Tamper detection on JSON
         let mut tampered_json = env.clone();
-        tampered_json.catalog_json = tampered_json
-            .catalog_json
-            .replace("\"epoch\": 1", "\"epoch\": 99");
+        tampered_json.catalog_json = tampered_json.catalog_json.replace("\"epoch\": 1", "\"epoch\": 99");
         assert!(verify_and_decode(&tampered_json, &ed_vk, &pqc_pk, now).is_err());
 
         // Tamper detection if ONLY ML-DSA-87 signature is corrupted (even if Ed25519 is valid!)

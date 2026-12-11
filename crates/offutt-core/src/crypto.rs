@@ -50,11 +50,7 @@ pub fn generate_ed25519_keypair() -> (SigningKey, VerifyingKey) {
     (signing_key, verifying_key)
 }
 
-pub fn save_ed25519_keys(
-    signing_key: &SigningKey,
-    private_path: &Path,
-    public_path: &Path,
-) -> Result<()> {
+pub fn save_ed25519_keys(signing_key: &SigningKey, private_path: &Path, public_path: &Path) -> Result<()> {
     let priv_pem = signing_key
         .to_pkcs8_pem(LineEnding::LF)
         .map_err(|e| OffuttError::Crypto(format!("failed to encode Ed25519 private key: {e}")))?;
@@ -90,11 +86,7 @@ pub fn sign_ed25519_b64(signing_key: &SigningKey, data: &[u8]) -> String {
     BASE64.encode(sig.to_bytes())
 }
 
-pub fn verify_ed25519_b64(
-    verifying_key: &VerifyingKey,
-    data: &[u8],
-    signature_b64: &str,
-) -> Result<()> {
+pub fn verify_ed25519_b64(verifying_key: &VerifyingKey, data: &[u8], signature_b64: &str) -> Result<()> {
     let raw = BASE64
         .decode(signature_b64.trim())
         .map_err(|e| OffuttError::InvalidSignature(format!("invalid base64 signature: {e}")))?;
@@ -108,8 +100,7 @@ pub fn verify_ed25519_b64(
 // --- Post-Quantum NIST FIPS 204 ML-DSA-87 (Security Level 5) ---
 
 pub fn generate_mldsa87_keypair() -> Result<(ml_dsa_87::PublicKey, ml_dsa_87::PrivateKey)> {
-    ml_dsa_87::try_keygen()
-        .map_err(|e| OffuttError::Crypto(format!("ML-DSA-87 keygen failed: {e}")))
+    ml_dsa_87::try_keygen().map_err(|e| OffuttError::Crypto(format!("ML-DSA-87 keygen failed: {e}")))
 }
 
 pub fn save_mldsa87_keys(
@@ -120,11 +111,7 @@ pub fn save_mldsa87_keys(
 ) -> Result<()> {
     let mut priv_bytes = private_key.clone().into_bytes();
     let pub_bytes = public_key.clone().into_bytes();
-    let priv_armored = Zeroizing::new(encode_armored_pem(
-        MLDSA87_PRIV_BEGIN,
-        MLDSA87_PRIV_END,
-        &priv_bytes,
-    ));
+    let priv_armored = Zeroizing::new(encode_armored_pem(MLDSA87_PRIV_BEGIN, MLDSA87_PRIV_END, &priv_bytes));
     priv_bytes.zeroize();
     let pub_armored = encode_armored_pem(MLDSA87_PUB_BEGIN, MLDSA87_PUB_END, &pub_bytes);
 
@@ -170,11 +157,7 @@ pub fn mldsa87_key_id(public_key: &ml_dsa_87::PublicKey) -> String {
     hex::encode(&digest[..8])
 }
 
-pub fn sign_mldsa87_b64(
-    private_key: &ml_dsa_87::PrivateKey,
-    data: &[u8],
-    context: &[u8],
-) -> Result<String> {
+pub fn sign_mldsa87_b64(private_key: &ml_dsa_87::PrivateKey, data: &[u8], context: &[u8]) -> Result<String> {
     let sig = private_key
         .try_sign(data, context)
         .map_err(|e| OffuttError::Crypto(format!("ML-DSA-87 signing failed: {e}")))?;
@@ -187,9 +170,9 @@ pub fn verify_mldsa87_b64(
     context: &[u8],
     signature_b64: &str,
 ) -> Result<()> {
-    let raw = BASE64.decode(signature_b64.trim()).map_err(|e| {
-        OffuttError::InvalidSignature(format!("invalid ML-DSA-87 base64 signature: {e}"))
-    })?;
+    let raw = BASE64
+        .decode(signature_b64.trim())
+        .map_err(|e| OffuttError::InvalidSignature(format!("invalid ML-DSA-87 base64 signature: {e}")))?;
     let sig: [u8; ml_dsa_87::SIG_LEN] = raw.try_into().map_err(|_| {
         OffuttError::InvalidSignature(format!(
             "invalid ML-DSA-87 signature length (expected {} bytes)",
@@ -197,9 +180,7 @@ pub fn verify_mldsa87_b64(
         ))
     })?;
     if !public_key.verify(data, &sig, context) {
-        return Err(OffuttError::InvalidSignature(
-            "ML-DSA-87 verification failed".into(),
-        ));
+        return Err(OffuttError::InvalidSignature("ML-DSA-87 verification failed".into()));
     }
     Ok(())
 }
@@ -219,11 +200,7 @@ pub fn generate_rsa_keypair(bits: usize) -> Result<(RsaPrivateKey, RsaPublicKey)
     Ok((priv_key, pub_key))
 }
 
-pub fn save_rsa_keys(
-    private_key: &RsaPrivateKey,
-    private_path: &Path,
-    public_path: &Path,
-) -> Result<()> {
+pub fn save_rsa_keys(private_key: &RsaPrivateKey, private_path: &Path, public_path: &Path) -> Result<()> {
     let priv_pem = private_key
         .to_pkcs8_pem(LineEnding::LF)
         .map_err(|e| OffuttError::Crypto(format!("failed to encode RSA private key: {e}")))?;
@@ -255,10 +232,7 @@ pub fn load_rsa_public_key_pem(pem: &str) -> Result<RsaPublicKey> {
         .map_err(|e| OffuttError::Crypto(format!("failed to parse RSA public key: {e}")))
 }
 
-pub fn sign_rsa_sha256_digest_b64(
-    private_key: &RsaPrivateKey,
-    sha256_digest: &[u8; 32],
-) -> Result<String> {
+pub fn sign_rsa_sha256_digest_b64(private_key: &RsaPrivateKey, sha256_digest: &[u8; 32]) -> Result<String> {
     let sig = private_key
         .sign(Pkcs1v15Sign::new::<Sha256>(), sha256_digest)
         .map_err(|e| OffuttError::Crypto(format!("RSA signing failed: {e}")))?;
@@ -337,9 +311,7 @@ pub fn crau_metadata_size(path: &Path) -> Result<Option<u64>> {
         1 => 20,
         2 => {
             if read < 24 {
-                return Err(OffuttError::Crypto(
-                    "truncated CrAU v2 payload header".into(),
-                ));
+                return Err(OffuttError::Crypto("truncated CrAU v2 payload header".into()));
             }
             24
         }
@@ -404,19 +376,12 @@ pub fn sign_payload_ed25519(signing_key: &SigningKey, digest: &FileDigest) -> St
     sign_ed25519_b64(signing_key, &msg)
 }
 
-pub fn verify_payload_ed25519(
-    verifying_key: &VerifyingKey,
-    digest: &FileDigest,
-    signature_b64: &str,
-) -> Result<()> {
+pub fn verify_payload_ed25519(verifying_key: &VerifyingKey, digest: &FileDigest, signature_b64: &str) -> Result<()> {
     let msg = payload_signing_message(digest);
     verify_ed25519_b64(verifying_key, &msg, signature_b64)
 }
 
-pub fn sign_payload_mldsa87(
-    private_key: &ml_dsa_87::PrivateKey,
-    digest: &FileDigest,
-) -> Result<String> {
+pub fn sign_payload_mldsa87(private_key: &ml_dsa_87::PrivateKey, digest: &FileDigest) -> Result<String> {
     let msg = payload_pqc_signing_message(digest);
     sign_mldsa87_b64(private_key, &msg, PAYLOAD_MLDSA_CONTEXT)
 }
@@ -453,13 +418,7 @@ pub struct PayloadBinding {
 impl PayloadBinding {
     /// Builds a binding with canonical encodings: app ID upper-cased, board
     /// lower-cased, channel lower-cased with any `-channel` suffix removed.
-    pub fn new(
-        app_id: &str,
-        board: &str,
-        channel: &str,
-        version: &str,
-        source_version: Option<&str>,
-    ) -> Self {
+    pub fn new(app_id: &str, board: &str, channel: &str, version: &str, source_version: Option<&str>) -> Self {
         Self {
             app_id: app_id.trim().to_ascii_uppercase(),
             board: board.trim().to_ascii_lowercase(),
@@ -493,10 +452,7 @@ fn push_binding(msg: &mut Vec<u8>, binding: &PayloadBinding) -> Result<()> {
 }
 
 /// `"offutt-payload-v2:" || sha256(32) || size_le(8) || fields`
-pub fn bound_payload_signing_message(
-    digest: &FileDigest,
-    binding: &PayloadBinding,
-) -> Result<Vec<u8>> {
+pub fn bound_payload_signing_message(digest: &FileDigest, binding: &PayloadBinding) -> Result<Vec<u8>> {
     let mut msg = Vec::with_capacity(BOUND_PAYLOAD_SIG_DOMAIN.len() + 32 + 8 + 128);
     msg.extend_from_slice(BOUND_PAYLOAD_SIG_DOMAIN);
     msg.extend_from_slice(&digest.sha256_bytes);
@@ -506,10 +462,7 @@ pub fn bound_payload_signing_message(
 }
 
 /// `"offutt-payload-pqc-v2:" || sha256(32) || sha512(64) || size_le(8) || fields`
-pub fn bound_payload_pqc_signing_message(
-    digest: &FileDigest,
-    binding: &PayloadBinding,
-) -> Result<Vec<u8>> {
+pub fn bound_payload_pqc_signing_message(digest: &FileDigest, binding: &PayloadBinding) -> Result<Vec<u8>> {
     let mut msg = Vec::with_capacity(BOUND_PAYLOAD_PQC_SIG_DOMAIN.len() + 32 + 64 + 8 + 128);
     msg.extend_from_slice(BOUND_PAYLOAD_PQC_SIG_DOMAIN);
     msg.extend_from_slice(&digest.sha256_bytes);
@@ -564,12 +517,7 @@ pub fn verify_bound_payload_mldsa87(
 // replayed responses without trusting the online server.
 
 /// `"offutt-freshness-v1:" || field(app_id) || field(board) || epoch_le(8) || expires_unix_le(8)`
-pub fn freshness_message(
-    app_id: &str,
-    board: &str,
-    epoch: u64,
-    expires_at_unix: i64,
-) -> Result<Vec<u8>> {
+pub fn freshness_message(app_id: &str, board: &str, epoch: u64, expires_at_unix: i64) -> Result<Vec<u8>> {
     let mut msg = Vec::with_capacity(FRESHNESS_SIG_DOMAIN.len() + 96);
     msg.extend_from_slice(FRESHNESS_SIG_DOMAIN);
     push_field(&mut msg, &app_id.trim().to_ascii_uppercase())?;

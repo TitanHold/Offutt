@@ -71,15 +71,11 @@ fn keygen_publish_verify_roundtrip_and_failure_paths() {
     }
 
     // RSA keys below 4096 bits are refused.
-    assert!(!run(&[
-        "keygen",
-        "--out-dir",
-        s(&root.join("weak")),
-        "--rsa-bits",
-        "2048"
-    ])
-    .status
-    .success());
+    assert!(
+        !run(&["keygen", "--out-dir", s(&root.join("weak")), "--rsa-bits", "2048"])
+            .status
+            .success()
+    );
 
     ok(&[
         "init-catalog",
@@ -126,9 +122,7 @@ fn keygen_publish_verify_roundtrip_and_failure_paths() {
     };
 
     // A --metadata-size that disagrees with the CrAU header is refused.
-    assert!(!publish(&payload, &["--metadata-size", "65536"])
-        .status
-        .success());
+    assert!(!publish(&payload, &["--metadata-size", "65536"]).status.success());
 
     // A non-CrAU file needs an explicit --metadata-size.
     let raw = root.join(format!("titaniumos-{VERSION}-raw.bin"));
@@ -142,10 +136,7 @@ fn keygen_publish_verify_roundtrip_and_failure_paths() {
         "publish failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(
-        storage.join(&payload_name).is_file(),
-        "payload not copied to storage"
-    );
+    assert!(storage.join(&payload_name).is_file(), "payload not copied to storage");
 
     ok(&[
         "verify-catalog",
@@ -157,27 +148,16 @@ fn keygen_publish_verify_roundtrip_and_failure_paths() {
         s(&ml_pub),
     ]);
     let inspect = ok(&["inspect", "--catalog", s(&catalog)]);
-    assert!(
-        inspect.contains(VERSION),
-        "inspect output lacks version:\n{inspect}"
-    );
+    assert!(inspect.contains(VERSION), "inspect output lacks version:\n{inspect}");
 
     // Pull the payload signatures out of the signed catalog.
-    let envelope: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(&catalog).unwrap()).unwrap();
-    let inner: serde_json::Value =
-        serde_json::from_str(envelope["catalog_json"].as_str().unwrap()).unwrap();
+    let envelope: serde_json::Value = serde_json::from_str(&fs::read_to_string(&catalog).unwrap()).unwrap();
+    let inner: serde_json::Value = serde_json::from_str(envelope["catalog_json"].as_str().unwrap()).unwrap();
     let full = &inner["channels"]["alpha"]["releases"][VERSION]["full_payload"];
     assert_eq!(full["metadata_size"].as_u64(), Some(124));
     let meta_sig = full["metadata_signature_rsa"].as_str().unwrap().to_string();
-    let ed_sig = full["payload_signature_ed25519"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let ml_sig = full["payload_signature_ml_dsa_87"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let ed_sig = full["payload_signature_ed25519"].as_str().unwrap().to_string();
+    let ml_sig = full["payload_signature_ml_dsa_87"].as_str().unwrap().to_string();
 
     let verify = |file: &Path, binding: &[&str]| {
         let mut args = vec![
@@ -220,25 +200,18 @@ fn keygen_publish_verify_roundtrip_and_failure_paths() {
     // signatures, nor under a different channel or version.
     let stored = storage.join(&payload_name);
     assert!(!verify(&stored, &[]).status.success());
-    assert!(
-        !verify(&stored, &["--channel", "stable", "--version", VERSION])
-            .status
-            .success()
-    );
-    assert!(!verify(
-        &stored,
-        &["--channel", "alpha", "--version", "2099.01.01.0"]
-    )
-    .status
-    .success());
+    assert!(!verify(&stored, &["--channel", "stable", "--version", VERSION])
+        .status
+        .success());
+    assert!(!verify(&stored, &["--channel", "alpha", "--version", "2099.01.01.0"])
+        .status
+        .success());
     assert!(!verify(&stored, &["--channel", "alpha"]).status.success());
 
     // refresh-catalog bumps the epoch and keeps the catalog verifiable.
     let epoch_of = |path: &Path| {
-        let env: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
-        let inner: serde_json::Value =
-            serde_json::from_str(env["catalog_json"].as_str().unwrap()).unwrap();
+        let env: serde_json::Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        let inner: serde_json::Value = serde_json::from_str(env["catalog_json"].as_str().unwrap()).unwrap();
         inner["epoch"].as_u64().unwrap()
     };
     let before = epoch_of(&catalog);

@@ -34,9 +34,9 @@ impl ReleaseVersion {
                     "non-numeric segment in '{trimmed}'"
                 )));
             }
-            let num = part.parse::<u64>().map_err(|_| {
-                OffuttError::InvalidVersion(format!("segment overflow in '{trimmed}'"))
-            })?;
+            let num = part
+                .parse::<u64>()
+                .map_err(|_| OffuttError::InvalidVersion(format!("segment overflow in '{trimmed}'")))?;
             segments.push(num);
         }
         Ok(Self {

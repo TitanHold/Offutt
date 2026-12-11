@@ -11,13 +11,12 @@ use axum::http::{header, Request, StatusCode};
 use chrono::{Duration, Utc};
 use http_body_util::BodyExt;
 use offutt_core::catalog::{
-    sign_catalog, Catalog, ChannelState, PayloadArtifact, ReleaseEntry, SignedCatalogEnvelope,
-    DEFAULT_APP_ID, DEFAULT_BOARD,
+    sign_catalog, Catalog, ChannelState, PayloadArtifact, ReleaseEntry, SignedCatalogEnvelope, DEFAULT_APP_ID,
+    DEFAULT_BOARD,
 };
 use offutt_core::crypto::{
-    generate_ed25519_keypair, generate_mldsa87_keypair, generate_rsa_keypair, sha256_file,
-    sha256_prefix, sign_bound_payload_ed25519, sign_bound_payload_mldsa87,
-    sign_rsa_sha256_digest_b64, PayloadBinding,
+    generate_ed25519_keypair, generate_mldsa87_keypair, generate_rsa_keypair, sha256_file, sha256_prefix,
+    sign_bound_payload_ed25519, sign_bound_payload_mldsa87, sign_rsa_sha256_digest_b64, PayloadBinding,
 };
 use offutt_core::StorageBackend;
 use offutt_server::state::LoadedCatalog;
@@ -60,13 +59,7 @@ fn build_fixture(expired: bool) -> TestFixture {
         f.write_all(full_bytes).unwrap();
     }
     let full_digest = sha256_file(&full_path).unwrap();
-    let full_binding = PayloadBinding::new(
-        DEFAULT_APP_ID,
-        DEFAULT_BOARD,
-        "stable",
-        "2026.12.05.0",
-        None,
-    );
+    let full_binding = PayloadBinding::new(DEFAULT_APP_ID, DEFAULT_BOARD, "stable", "2026.12.05.0", None);
     let full_meta_digest = sha256_prefix(&full_path, 16).unwrap();
     let full_artifact = PayloadArtifact {
         filename: full_name.into(),
@@ -77,14 +70,8 @@ fn build_fixture(expired: bool) -> TestFixture {
         sha512_hex: full_digest.sha512_hex.clone(),
         metadata_size: 16,
         metadata_signature_rsa: sign_rsa_sha256_digest_b64(&rsa_sk, &full_meta_digest).unwrap(),
-        payload_signature_ed25519: sign_bound_payload_ed25519(&ed_sk, &full_digest, &full_binding)
-            .unwrap(),
-        payload_signature_ml_dsa_87: sign_bound_payload_mldsa87(
-            &pqc_sk,
-            &full_digest,
-            &full_binding,
-        )
-        .unwrap(),
+        payload_signature_ed25519: sign_bound_payload_ed25519(&ed_sk, &full_digest, &full_binding).unwrap(),
+        payload_signature_ml_dsa_87: sign_bound_payload_mldsa87(&pqc_sk, &full_digest, &full_binding).unwrap(),
         is_delta: false,
         source_version: None,
     };
@@ -114,18 +101,8 @@ fn build_fixture(expired: bool) -> TestFixture {
         sha512_hex: delta_digest.sha512_hex.clone(),
         metadata_size: 12,
         metadata_signature_rsa: sign_rsa_sha256_digest_b64(&rsa_sk, &delta_meta_digest).unwrap(),
-        payload_signature_ed25519: sign_bound_payload_ed25519(
-            &ed_sk,
-            &delta_digest,
-            &delta_binding,
-        )
-        .unwrap(),
-        payload_signature_ml_dsa_87: sign_bound_payload_mldsa87(
-            &pqc_sk,
-            &delta_digest,
-            &delta_binding,
-        )
-        .unwrap(),
+        payload_signature_ed25519: sign_bound_payload_ed25519(&ed_sk, &delta_digest, &delta_binding).unwrap(),
+        payload_signature_ml_dsa_87: sign_bound_payload_mldsa87(&pqc_sk, &delta_digest, &delta_binding).unwrap(),
         is_delta: true,
         source_version: Some("2026.12.04.0".into()),
     };
@@ -184,10 +161,7 @@ fn build_fixture(expired: bool) -> TestFixture {
     };
     let app_state = AppState::new(loaded, storage, ed_vk, pqc_pk, true, 64 * 1024);
 
-    TestFixture {
-        temp_dir,
-        app_state,
-    }
+    TestFixture { temp_dir, app_state }
 }
 
 #[tokio::test]
@@ -218,46 +192,19 @@ async fn omaha_serves_delta_full_noupdate_and_security_headers() {
 
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(
-        resp.headers()
-            .get("x-content-type-options")
-            .unwrap()
-            .to_str()
-            .unwrap(),
+        resp.headers().get("x-content-type-options").unwrap().to_str().unwrap(),
         "nosniff"
     );
+    assert_eq!(resp.headers().get("x-frame-options").unwrap().to_str().unwrap(), "DENY");
     assert_eq!(
-        resp.headers()
-            .get("x-frame-options")
-            .unwrap()
-            .to_str()
-            .unwrap(),
-        "DENY"
-    );
-    assert_eq!(
-        resp.headers()
-            .get("referrer-policy")
-            .unwrap()
-            .to_str()
-            .unwrap(),
+        resp.headers().get("referrer-policy").unwrap().to_str().unwrap(),
         "no-referrer"
     );
     assert_eq!(
-        resp.headers()
-            .get("content-security-policy")
-            .unwrap()
-            .to_str()
-            .unwrap(),
+        resp.headers().get("content-security-policy").unwrap().to_str().unwrap(),
         "default-src 'none'"
     );
-    let body = String::from_utf8(
-        resp.into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
+    let body = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
     assert!(body.contains("status=\"ok\""));
     assert!(body.contains("IsDeltaPayload=\"true\""));
     assert!(body.contains("OffuttSha512="));
@@ -295,15 +242,7 @@ async fn omaha_serves_delta_full_noupdate_and_security_headers() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let body = String::from_utf8(
-        resp.into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
+    let body = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
     assert!(body.contains("IsDeltaPayload=\"false\""));
     assert!(body.contains("titaniumos-2026.12.05.0-full.bin"));
 
@@ -320,15 +259,7 @@ async fn omaha_serves_delta_full_noupdate_and_security_headers() {
         )
         .await
         .unwrap();
-    let body = String::from_utf8(
-        resp.into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
+    let body = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
     assert!(body.contains("status=\"noupdate\""));
     // Every <updatecheck>, including noupdate, carries the offline-signed
     // freshness statement so a frozen server can't hide newer releases forever.
@@ -342,8 +273,7 @@ async fn omaha_serves_delta_full_noupdate_and_security_headers() {
     }
 
     // 4. Unknown appid
-    let unknown_req_xml =
-        delta_req_xml.replace(DEFAULT_APP_ID, "{DEADBEEF-0000-0000-0000-000000000000}");
+    let unknown_req_xml = delta_req_xml.replace(DEFAULT_APP_ID, "{DEADBEEF-0000-0000-0000-000000000000}");
     let resp = app
         .oneshot(
             Request::builder()
@@ -354,15 +284,7 @@ async fn omaha_serves_delta_full_noupdate_and_security_headers() {
         )
         .await
         .unwrap();
-    let body = String::from_utf8(
-        resp.into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
+    let body = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
     assert!(body.contains("error-unknownApplication"));
 }
 

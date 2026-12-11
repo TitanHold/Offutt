@@ -5,9 +5,9 @@ use std::sync::atomic::Ordering;
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::header::{
-    ACCEPT_RANGES, AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE,
-    CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, LOCATION, RANGE, REFERRER_POLICY, RETRY_AFTER,
-    STRICT_TRANSPORT_SECURITY, WWW_AUTHENTICATE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+    ACCEPT_RANGES, AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_SECURITY_POLICY, CONTENT_TYPE,
+    ETAG, LOCATION, RANGE, REFERRER_POLICY, RETRY_AFTER, STRICT_TRANSPORT_SECURITY, WWW_AUTHENTICATE,
+    X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -15,9 +15,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use offutt_core::catalog::{normalize_channel_name, ReleaseEntry};
-use offutt_core::omaha::{
-    parse_omaha_request, render_omaha_response, resolve_update, FreshnessAttrs, OmahaAppOutcome,
-};
+use offutt_core::omaha::{parse_omaha_request, render_omaha_response, resolve_update, FreshnessAttrs, OmahaAppOutcome};
 use offutt_core::{validate_payload_filename, OffuttError, StorageBackend};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -90,10 +88,7 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .merge(update_route)
         .route("/api/v1/channels", get(handle_list_channels))
-        .route(
-            "/api/v1/channels/{channel}/latest",
-            get(handle_channel_latest),
-        )
+        .route("/api/v1/channels/{channel}/latest", get(handle_channel_latest))
         .route("/api/v1/catalog.json", get(handle_raw_catalog))
         .route("/payloads/{filename}", get(handle_payload_download))
         .route("/healthz", get(handle_healthz))
@@ -126,17 +121,10 @@ pub fn build_router(state: AppState) -> Router {
 }
 
 async fn handle_omaha_update(State(state): State<AppState>, body: Bytes) -> Response {
-    state
-        .metrics
-        .omaha_requests_total
-        .fetch_add(1, Ordering::Relaxed);
+    state.metrics.omaha_requests_total.fetch_add(1, Ordering::Relaxed);
 
     if body.len() > state.max_omaha_body_bytes {
-        return (
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "Omaha request exceeds body size limit",
-        )
-            .into_response();
+        return (StatusCode::PAYLOAD_TOO_LARGE, "Omaha request exceeds body size limit").into_response();
     }
 
     let Ok(xml_str) = std::str::from_utf8(&body) else {
@@ -146,11 +134,7 @@ async fn handle_omaha_update(State(state): State<AppState>, body: Bytes) -> Resp
     let req = match parse_omaha_request(xml_str) {
         Ok(req) => req,
         Err(OffuttError::PayloadTooLarge) => {
-            return (
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "Omaha request exceeds body size limit",
-            )
-                .into_response();
+            return (StatusCode::PAYLOAD_TOO_LARGE, "Omaha request exceeds body size limit").into_response();
         }
         Err(err) => {
             return (StatusCode::BAD_REQUEST, format!("invalid Omaha XML: {err}")).into_response();
@@ -175,16 +159,10 @@ async fn handle_omaha_update(State(state): State<AppState>, body: Bytes) -> Resp
         let outcome = resolve_update(&loaded.catalog, app, &state.storage, now);
         match &outcome {
             OmahaAppOutcome::UpdateAvailable(_) => {
-                state
-                    .metrics
-                    .omaha_updates_served_total
-                    .fetch_add(1, Ordering::Relaxed);
+                state.metrics.omaha_updates_served_total.fetch_add(1, Ordering::Relaxed);
             }
             OmahaAppOutcome::NoUpdate { .. } | OmahaAppOutcome::UnknownApplication { .. } => {
-                state
-                    .metrics
-                    .omaha_noupdate_total
-                    .fetch_add(1, Ordering::Relaxed);
+                state.metrics.omaha_noupdate_total.fetch_add(1, Ordering::Relaxed);
             }
         }
         outcomes.push(outcome);
@@ -238,10 +216,7 @@ async fn handle_list_channels(State(state): State<AppState>) -> Response {
     (StatusCode::OK, [(CACHE_CONTROL, "no-cache")], Json(resp)).into_response()
 }
 
-async fn handle_channel_latest(
-    State(state): State<AppState>,
-    Path(channel_param): Path<String>,
-) -> Response {
+async fn handle_channel_latest(State(state): State<AppState>, Path(channel_param): Path<String>) -> Response {
     let now = Utc::now();
     let channel_name = normalize_channel_name(&channel_param);
     let loaded = state.catalog.read().await;
@@ -334,13 +309,7 @@ async fn handle_payload_download(
     headers: HeaderMap,
 ) -> Response {
     if let Err(err) = validate_payload_filename(&filename) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                error: err.to_string(),
-            }),
-        )
-            .into_response();
+        return (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: err.to_string() })).into_response();
     }
 
     let artifact_sha256_hex = {
@@ -359,10 +328,7 @@ async fn handle_payload_download(
         }
     };
 
-    state
-        .metrics
-        .payload_downloads_total
-        .fetch_add(1, Ordering::Relaxed);
+    state.metrics.payload_downloads_total.fetch_add(1, Ordering::Relaxed);
 
     match &state.storage {
         StorageBackend::LocalFs { .. } => {
@@ -414,11 +380,7 @@ async fn handle_payload_download(
                 };
 
                 if file.seek(SeekFrom::Start(start)).await.is_err() {
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "failed to seek payload file",
-                    )
-                        .into_response();
+                    return (StatusCode::INTERNAL_SERVER_ERROR, "failed to seek payload file").into_response();
                 }
 
                 let slice_len = end - start + 1;
@@ -448,23 +410,21 @@ async fn handle_payload_download(
                 .body(Body::from_stream(stream))
                 .unwrap()
         }
-        StorageBackend::S3R2 { .. } => {
-            match state.storage.resolve_s3_redirect_url(&filename, Utc::now()) {
-                Ok(url) => Response::builder()
-                    .status(StatusCode::FOUND)
-                    .header(LOCATION, url)
-                    .header(CACHE_CONTROL, "no-store")
-                    .body(Body::empty())
-                    .unwrap(),
-                Err(err) => (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        error: format!("failed to resolve S3/R2 payload URL: {err}"),
-                    }),
-                )
-                    .into_response(),
-            }
-        }
+        StorageBackend::S3R2 { .. } => match state.storage.resolve_s3_redirect_url(&filename, Utc::now()) {
+            Ok(url) => Response::builder()
+                .status(StatusCode::FOUND)
+                .header(LOCATION, url)
+                .header(CACHE_CONTROL, "no-store")
+                .body(Body::empty())
+                .unwrap(),
+            Err(err) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: format!("failed to resolve S3/R2 payload URL: {err}"),
+                }),
+            )
+                .into_response(),
+        },
     }
 }
 

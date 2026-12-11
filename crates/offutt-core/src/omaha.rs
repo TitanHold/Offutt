@@ -84,9 +84,7 @@ pub fn parse_omaha_request(xml: &str) -> Result<OmahaRequest> {
             Ok(Event::Start(e)) => {
                 depth += 1;
                 if depth > MAX_XML_DEPTH {
-                    return Err(OffuttError::InvalidOmahaXml(
-                        "XML nesting exceeds maximum depth".into(),
-                    ));
+                    return Err(OffuttError::InvalidOmahaXml("XML nesting exceeds maximum depth".into()));
                 }
                 let tag = e.name().as_ref().to_owned();
                 if tag == "app" {
@@ -114,9 +112,7 @@ pub fn parse_omaha_request(xml: &str) -> Result<OmahaRequest> {
             }
             Ok(Event::Empty(e)) => {
                 if depth + 1 > MAX_XML_DEPTH {
-                    return Err(OffuttError::InvalidOmahaXml(
-                        "XML nesting exceeds maximum depth".into(),
-                    ));
+                    return Err(OffuttError::InvalidOmahaXml("XML nesting exceeds maximum depth".into()));
                 }
                 let tag = e.name().as_ref().to_owned();
                 let was_app = tag == "app";
@@ -157,9 +153,7 @@ pub fn parse_omaha_request(xml: &str) -> Result<OmahaRequest> {
                 }
             }
             Ok(Event::DocType(_)) => {
-                return Err(OffuttError::InvalidOmahaXml(
-                    "DTD declarations are prohibited".into(),
-                ));
+                return Err(OffuttError::InvalidOmahaXml("DTD declarations are prohibited".into()));
             }
             Ok(Event::Eof) => break,
             Ok(_) => {}
@@ -167,9 +161,8 @@ pub fn parse_omaha_request(xml: &str) -> Result<OmahaRequest> {
         }
     }
 
-    let protocol = protocol.ok_or_else(|| {
-        OffuttError::InvalidOmahaXml("missing <request protocol=\"...\"> element".into())
-    })?;
+    let protocol =
+        protocol.ok_or_else(|| OffuttError::InvalidOmahaXml("missing <request protocol=\"...\"> element".into()))?;
     if protocol != "3.0" {
         return Err(OffuttError::InvalidOmahaXml(format!(
             "unsupported Omaha protocol '{protocol}' (expected '3.0')"
@@ -259,12 +252,10 @@ fn handle_element_attrs(
                 }
             }
 
-            let app_id = app_id.ok_or_else(|| {
-                OffuttError::InvalidOmahaXml("missing appid attribute on <app>".into())
-            })?;
-            let version = version.ok_or_else(|| {
-                OffuttError::InvalidOmahaXml("missing version attribute on <app>".into())
-            })?;
+            let app_id =
+                app_id.ok_or_else(|| OffuttError::InvalidOmahaXml("missing appid attribute on <app>".into()))?;
+            let version =
+                version.ok_or_else(|| OffuttError::InvalidOmahaXml("missing version attribute on <app>".into()))?;
 
             *current_app = Some(OmahaAppRequest {
                 app_id,
@@ -422,10 +413,7 @@ pub struct FreshnessAttrs {
 }
 
 impl FreshnessAttrs {
-    pub fn from_envelope(
-        envelope: &crate::catalog::SignedCatalogEnvelope,
-        catalog: &crate::catalog::Catalog,
-    ) -> Self {
+    pub fn from_envelope(envelope: &crate::catalog::SignedCatalogEnvelope, catalog: &crate::catalog::Catalog) -> Self {
         Self {
             epoch: catalog.epoch,
             expires_at_unix: catalog.expires_at.timestamp(),
@@ -448,9 +436,7 @@ pub fn render_omaha_response(
     now: DateTime<Utc>,
 ) -> Result<String> {
     let fresh_epoch = freshness.map(|f| f.epoch.to_string()).unwrap_or_default();
-    let fresh_expires = freshness
-        .map(|f| f.expires_at_unix.to_string())
-        .unwrap_or_default();
+    let fresh_expires = freshness.map(|f| f.expires_at_unix.to_string()).unwrap_or_default();
     let mut writer = Writer::new(Cursor::new(Vec::new()));
     writer.write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), None)))?;
 
@@ -534,29 +520,19 @@ pub fn render_omaha_response(
 
                 writer.write_event(Event::Start(BytesStart::new("actions")))?;
                 let meta_size = dir.payload.metadata_size.to_string();
-                let is_delta = if dir.payload.is_delta {
-                    "true"
-                } else {
-                    "false"
-                };
+                let is_delta = if dir.payload.is_delta { "true" } else { "false" };
                 let scatter = dir.max_days_to_scatter.to_string();
                 let mut action = BytesStart::new("action");
                 action.push_attribute(("event", "postinstall"));
                 action.push_attribute(("ChromeOSVersion", dir.target_version.as_str()));
                 action.push_attribute(("sha256", dir.payload.sha256_b64.as_str()));
                 action.push_attribute(("MetadataSize", meta_size.as_str()));
-                action.push_attribute((
-                    "MetadataSignatureRsa",
-                    dir.payload.metadata_signature_rsa.as_str(),
-                ));
+                action.push_attribute(("MetadataSignatureRsa", dir.payload.metadata_signature_rsa.as_str()));
                 action.push_attribute(("IsDeltaPayload", is_delta));
                 action.push_attribute(("MaxDaysToScatter", scatter.as_str()));
                 action.push_attribute(("DisablePayloadBackoff", "false"));
                 action.push_attribute(("OffuttSha512", dir.payload.sha512_b64.as_str()));
-                action.push_attribute((
-                    "OffuttSignatureEd25519",
-                    dir.payload.payload_signature_ed25519.as_str(),
-                ));
+                action.push_attribute(("OffuttSignatureEd25519", dir.payload.payload_signature_ed25519.as_str()));
                 action.push_attribute((
                     "OffuttSignatureMlDsa87",
                     dir.payload.payload_signature_ml_dsa_87.as_str(),
@@ -577,8 +553,7 @@ pub fn render_omaha_response(
     writer.write_event(Event::End(BytesEnd::new("response")))?;
 
     let bytes = writer.into_inner().into_inner();
-    String::from_utf8(bytes)
-        .map_err(|e| OffuttError::InvalidOmahaXml(format!("UTF-8 encoding error: {e}")))
+    String::from_utf8(bytes).map_err(|e| OffuttError::InvalidOmahaXml(format!("UTF-8 encoding error: {e}")))
 }
 
 #[cfg(test)]
@@ -683,9 +658,7 @@ mod tests {
         // Reject requests exceeding MAX_OMAHA_APPS
         let mut many = String::from(r#"<request protocol="3.0">"#);
         for i in 0..=MAX_OMAHA_APPS {
-            many.push_str(&format!(
-                r#"<app appid="a{i}" version="1"><updatecheck/></app>"#
-            ));
+            many.push_str(&format!(r#"<app appid="a{i}" version="1"><updatecheck/></app>"#));
         }
         many.push_str("</request>");
         assert!(parse_omaha_request(&many).is_err());
@@ -714,9 +687,7 @@ mod tests {
             OmahaAppOutcome::UpdateAvailable(dir) => {
                 assert!(dir.payload.is_delta);
                 assert_eq!(dir.target_version, "2026.12.05.0");
-                let xml =
-                    render_omaha_response(&[OmahaAppOutcome::UpdateAvailable(dir)], None, now)
-                        .unwrap();
+                let xml = render_omaha_response(&[OmahaAppOutcome::UpdateAvailable(dir)], None, now).unwrap();
                 assert!(xml.contains("IsDeltaPayload=\"true\""));
                 assert!(xml.contains("MetadataSignatureRsa=\"RSASIG_DELTA\""));
                 // <package hash_sha256> is hex (update_engine HexStringToBytes);
