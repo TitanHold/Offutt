@@ -8,8 +8,7 @@ use chrono::{DateTime, Utc};
 use ed25519_dalek::VerifyingKey;
 use fips204::ml_dsa_87;
 use offutt_core::catalog::{
-    validate_epoch_monotonic, verify_and_decode_with_options, Catalog, PayloadArtifact,
-    SignedCatalogEnvelope,
+    validate_epoch_monotonic, verify_and_decode_with_options, Catalog, PayloadArtifact, SignedCatalogEnvelope,
 };
 use offutt_core::StorageBackend;
 use tokio::sync::RwLock;
@@ -90,15 +89,11 @@ impl AppState {
                 validate_epoch_monotonic(guard.catalog.epoch, candidate.catalog.epoch)?;
                 let new_epoch = candidate.catalog.epoch;
                 *guard = candidate;
-                self.metrics
-                    .catalog_reloads_total
-                    .fetch_add(1, Ordering::Relaxed);
+                self.metrics.catalog_reloads_total.fetch_add(1, Ordering::Relaxed);
                 Ok(new_epoch)
             }
             Err(err) => {
-                self.metrics
-                    .catalog_reload_errors_total
-                    .fetch_add(1, Ordering::Relaxed);
+                self.metrics.catalog_reload_errors_total.fetch_add(1, Ordering::Relaxed);
                 Err(err)
             }
         }
@@ -116,19 +111,8 @@ pub fn load_and_verify_catalog(
         .with_context(|| format!("failed to read catalog '{}'", catalog_path.display()))?;
     let envelope: SignedCatalogEnvelope = serde_json::from_str(&raw)
         .with_context(|| format!("failed to parse catalog JSON '{}'", catalog_path.display()))?;
-    let catalog = verify_and_decode_with_options(
-        &envelope,
-        verifying_key,
-        pqc_verifying_key,
-        now,
-        !enforce_expiry,
-    )
-    .with_context(|| {
-        format!(
-            "catalog verification failed for '{}'",
-            catalog_path.display()
-        )
-    })?;
+    let catalog = verify_and_decode_with_options(&envelope, verifying_key, pqc_verifying_key, now, !enforce_expiry)
+        .with_context(|| format!("catalog verification failed for '{}'", catalog_path.display()))?;
     Ok(LoadedCatalog {
         envelope,
         catalog,
@@ -136,10 +120,7 @@ pub fn load_and_verify_catalog(
     })
 }
 
-pub fn find_payload_in_catalog<'a>(
-    catalog: &'a Catalog,
-    filename: &str,
-) -> Option<&'a PayloadArtifact> {
+pub fn find_payload_in_catalog<'a>(catalog: &'a Catalog, filename: &str) -> Option<&'a PayloadArtifact> {
     for channel in catalog.channels.values() {
         for release in channel.releases.values() {
             if release.full_payload.filename == filename {

@@ -29,20 +29,18 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|| PathBuf::from("/etc/offutt/offutt.toml"));
 
     let config = OffuttConfig::load(&config_path)?;
-    let verifying_key = load_ed25519_verifying_key(&config.catalog.ed25519_pubkey_path)
-        .with_context(|| {
-            format!(
-                "failed to load Ed25519 public key '{}'",
-                config.catalog.ed25519_pubkey_path.display()
-            )
-        })?;
-    let pqc_verifying_key = load_mldsa87_public_key(&config.catalog.ml_dsa_87_pubkey_path)
-        .with_context(|| {
-            format!(
-                "failed to load ML-DSA-87 public key '{}'",
-                config.catalog.ml_dsa_87_pubkey_path.display()
-            )
-        })?;
+    let verifying_key = load_ed25519_verifying_key(&config.catalog.ed25519_pubkey_path).with_context(|| {
+        format!(
+            "failed to load Ed25519 public key '{}'",
+            config.catalog.ed25519_pubkey_path.display()
+        )
+    })?;
+    let pqc_verifying_key = load_mldsa87_public_key(&config.catalog.ml_dsa_87_pubkey_path).with_context(|| {
+        format!(
+            "failed to load ML-DSA-87 public key '{}'",
+            config.catalog.ml_dsa_87_pubkey_path.display()
+        )
+    })?;
 
     let loaded = load_and_verify_catalog(
         &config.catalog.path,

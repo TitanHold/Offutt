@@ -92,10 +92,9 @@ fn default_enforce_catalog_expiry() -> bool {
 
 impl OffuttConfig {
     pub fn load(path: &Path) -> Result<Self> {
-        let raw = fs::read_to_string(path)
-            .with_context(|| format!("failed to read config '{}'", path.display()))?;
-        let mut cfg: OffuttConfig = toml::from_str(&raw)
-            .with_context(|| format!("failed to parse TOML config '{}'", path.display()))?;
+        let raw = fs::read_to_string(path).with_context(|| format!("failed to read config '{}'", path.display()))?;
+        let mut cfg: OffuttConfig =
+            toml::from_str(&raw).with_context(|| format!("failed to parse TOML config '{}'", path.display()))?;
         cfg.apply_env_overrides();
         Ok(cfg)
     }
@@ -173,11 +172,7 @@ impl OffuttConfig {
                     .s3_bucket
                     .clone()
                     .context("storage.s3_bucket is required for s3/r2 backend")?;
-                let region = self
-                    .storage
-                    .s3_region
-                    .clone()
-                    .unwrap_or_else(|| "auto".to_string());
+                let region = self.storage.s3_region.clone().unwrap_or_else(|| "auto".to_string());
                 Ok(StorageBackend::S3R2 {
                     endpoint,
                     bucket,

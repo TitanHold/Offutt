@@ -9,20 +9,18 @@ use anyhow::{bail, Context, Result};
 use chrono::{Duration, Utc};
 use clap::{Parser, Subcommand};
 use offutt_core::catalog::{
-    normalize_channel_name, sign_catalog, verify_and_decode_with_options, Catalog, ChannelState,
-    PayloadArtifact, ReleaseEntry, SignedCatalogEnvelope, DEFAULT_APP_ID, DEFAULT_BOARD,
+    normalize_channel_name, sign_catalog, verify_and_decode_with_options, Catalog, ChannelState, PayloadArtifact,
+    ReleaseEntry, SignedCatalogEnvelope, DEFAULT_APP_ID, DEFAULT_BOARD,
 };
 use offutt_core::crypto::{
     crau_metadata_size, generate_ed25519_keypair, generate_mldsa87_keypair, generate_rsa_keypair,
-    load_ed25519_signing_key, load_ed25519_verifying_key, load_mldsa87_private_key,
-    load_mldsa87_public_key, load_rsa_private_key, load_rsa_public_key, save_ed25519_keys,
-    save_mldsa87_keys, save_rsa_keys, sha256_file, sha256_prefix, sign_payload_ed25519,
-    sign_payload_mldsa87, sign_rsa_sha256_digest_b64, verify_payload_ed25519,
+    load_ed25519_signing_key, load_ed25519_verifying_key, load_mldsa87_private_key, load_mldsa87_public_key,
+    load_rsa_private_key, load_rsa_public_key, save_ed25519_keys, save_mldsa87_keys, save_rsa_keys, sha256_file,
+    sha256_prefix, sign_payload_ed25519, sign_payload_mldsa87, sign_rsa_sha256_digest_b64, verify_payload_ed25519,
     verify_payload_mldsa87, verify_rsa_sha256_digest_b64, PayloadBinding,
 };
 use offutt_core::crypto::{
-    sign_bound_payload_ed25519, sign_bound_payload_mldsa87, verify_bound_payload_ed25519,
-    verify_bound_payload_mldsa87,
+    sign_bound_payload_ed25519, sign_bound_payload_mldsa87, verify_bound_payload_ed25519, verify_bound_payload_mldsa87,
 };
 use offutt_core::{validate_payload_filename, ReleaseVersion};
 use rsa::pkcs8::{EncodePublicKey, LineEnding};
@@ -321,13 +319,7 @@ fn main() -> Result<()> {
             mldsa87_key,
             mldsa87_pubkey,
             ttl_hours,
-        } => cmd_refresh_catalog(
-            &catalog,
-            &ed25519_key,
-            &mldsa87_key,
-            &mldsa87_pubkey,
-            ttl_hours,
-        ),
+        } => cmd_refresh_catalog(&catalog, &ed25519_key, &mldsa87_key, &mldsa87_pubkey, ttl_hours),
         Commands::Inspect { catalog } => cmd_inspect(&catalog),
     }
 }
@@ -356,10 +348,7 @@ fn cmd_keygen(out_dir: &Path, rsa_bits: usize) -> Result<()> {
         &out_dir.join("update-payload-key.pub.pem"),
     )?;
 
-    println!(
-        "Generated Offutt hybrid PQC signing keys in {}:",
-        out_dir.display()
-    );
+    println!("Generated Offutt hybrid PQC signing keys in {}:", out_dir.display());
     println!("  offutt-ed25519.key         (mode 0600, keep offline)");
     println!("  offutt-ed25519.pub         (deploy to offutt-server & device)");
     println!("  offutt-mldsa87.key         (mode 0600, FIPS 204 ML-DSA-87, keep offline)");
@@ -537,15 +526,12 @@ fn cmd_publish(args: PublishArgs) -> Result<()> {
 
     if let Some(ref src_ver) = args.delta_from {
         ReleaseVersion::parse(src_ver)?;
-        let release = channel_entry
-            .releases
-            .get_mut(&args.version)
-            .with_context(|| {
-                format!(
-                    "cannot publish delta for '{channel_name}/{}' before publishing its full payload",
-                    args.version
-                )
-            })?;
+        let release = channel_entry.releases.get_mut(&args.version).with_context(|| {
+            format!(
+                "cannot publish delta for '{channel_name}/{}' before publishing its full payload",
+                args.version
+            )
+        })?;
         release.delta_payloads.insert(src_ver.clone(), artifact);
     } else {
         let existing_deltas = channel_entry
@@ -581,10 +567,7 @@ fn cmd_publish(args: PublishArgs) -> Result<()> {
         copy_atomic(&args.file, &dest)?;
     }
 
-    catalog.epoch = catalog
-        .epoch
-        .checked_add(1)
-        .context("catalog epoch overflow")?;
+    catalog.epoch = catalog.epoch.checked_add(1).context("catalog epoch overflow")?;
     catalog.generated_at = now;
     catalog.expires_at = now + Duration::hours(args.ttl_hours);
 
@@ -593,11 +576,7 @@ fn cmd_publish(args: PublishArgs) -> Result<()> {
 
     println!(
         "Published {} payload '{}' for channel '{}' version {} (new epoch: {}, expires: {})",
-        if args.delta_from.is_some() {
-            "delta"
-        } else {
-            "full"
-        },
+        if args.delta_from.is_some() { "delta" } else { "full" },
         filename,
         channel_name,
         args.version,
@@ -617,8 +596,7 @@ fn cmd_verify_catalog(
     let pqc_pk = load_mldsa87_public_key(mldsa87_pubkey_path)?;
     let raw = fs::read_to_string(catalog_path)?;
     let envelope: SignedCatalogEnvelope = serde_json::from_str(&raw)?;
-    let catalog =
-        verify_and_decode_with_options(&envelope, &ed_vk, &pqc_pk, Utc::now(), allow_expired)?;
+    let catalog = verify_and_decode_with_options(&envelope, &ed_vk, &pqc_pk, Utc::now(), allow_expired)?;
     println!(
         "Catalog OK: app_id={} board={} epoch={} key_id={} pqc_key_id={} expires_at={}",
         catalog.app_id,
@@ -657,8 +635,7 @@ fn cmd_verify_payload(args: VerifyPayloadArgs) -> Result<()> {
 
     if let Some(expected) = args.expected_sha256 {
         let normalized = expected.trim();
-        let matches =
-            normalized.eq_ignore_ascii_case(&digest.sha256_hex) || normalized == digest.sha256_b64;
+        let matches = normalized.eq_ignore_ascii_case(&digest.sha256_hex) || normalized == digest.sha256_b64;
         if !matches {
             bail!(
                 "SHA-256 mismatch: expected '{}', got hex '{}' (b64 '{}')",
@@ -671,8 +648,7 @@ fn cmd_verify_payload(args: VerifyPayloadArgs) -> Result<()> {
 
     if let Some(expected512) = args.expected_sha512 {
         let normalized = expected512.trim();
-        let matches =
-            normalized.eq_ignore_ascii_case(&digest.sha512_hex) || normalized == digest.sha512_b64;
+        let matches = normalized.eq_ignore_ascii_case(&digest.sha512_hex) || normalized == digest.sha512_b64;
         if !matches {
             bail!(
                 "SHA-512 mismatch: expected '{}', got hex '{}' (b64 '{}')",
@@ -689,13 +665,7 @@ fn cmd_verify_payload(args: VerifyPayloadArgs) -> Result<()> {
     match (&args.channel, &args.version) {
         (Some(channel), Some(version)) => {
             ReleaseVersion::parse(version)?;
-            let binding = PayloadBinding::new(
-                &args.app_id,
-                &args.board,
-                channel,
-                version,
-                args.delta_from.as_deref(),
-            );
+            let binding = PayloadBinding::new(&args.app_id, &args.board, channel, version, args.delta_from.as_deref());
             verify_bound_payload_ed25519(&ed_vk, &digest, &binding, &args.payload_sig)
                 .context("v2 Ed25519 payload signature (bound to app/board/channel/version)")?;
             verify_bound_payload_mldsa87(&pqc_pk, &digest, &binding, &args.mldsa87_sig)
@@ -843,10 +813,7 @@ fn cmd_refresh_catalog(
     let mut catalog = verify_and_decode_with_options(&envelope, &ed_vk, &pqc_pk, now, true)
         .context("existing catalog failed hybrid Ed25519 + ML-DSA-87 verification")?;
 
-    catalog.epoch = catalog
-        .epoch
-        .checked_add(1)
-        .context("catalog epoch overflow")?;
+    catalog.epoch = catalog.epoch.checked_add(1).context("catalog epoch overflow")?;
     catalog.generated_at = now;
     catalog.expires_at = now + Duration::hours(ttl_hours);
 
@@ -871,13 +838,9 @@ fn cmd_refresh_catalog(
 /// update_engine. `sign-payload` / `verify-payload` (`allow_whole_file = true`)
 /// keep signing the whole file, which is what detached disk-image
 /// signatures (`<image>.offutt.sig.json`) use.
-fn resolve_metadata_size(
-    file: &Path,
-    explicit: Option<u64>,
-    allow_whole_file: bool,
-) -> Result<u64> {
-    let parsed = crau_metadata_size(file)
-        .with_context(|| format!("failed to read CrAU header of {}", file.display()))?;
+fn resolve_metadata_size(file: &Path, explicit: Option<u64>, allow_whole_file: bool) -> Result<u64> {
+    let parsed =
+        crau_metadata_size(file).with_context(|| format!("failed to read CrAU header of {}", file.display()))?;
     match (parsed, explicit) {
         (Some(p), Some(e)) if p != e => bail!(
             "--metadata-size {e} does not match the CrAU payload header ({p}) in {}",

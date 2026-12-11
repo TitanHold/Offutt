@@ -52,9 +52,7 @@ pub fn validate_payload_filename(name: &str) -> Result<()> {
 impl StorageBackend {
     pub fn codebase_url(&self) -> String {
         match self {
-            StorageBackend::LocalFs {
-                public_base_url, ..
-            } => {
+            StorageBackend::LocalFs { public_base_url, .. } => {
                 format!("{}/payloads/", public_base_url.trim_end_matches('/'))
             }
             StorageBackend::S3R2 {
@@ -84,16 +82,13 @@ impl StorageBackend {
                 "local file resolution requested for non-LocalFs backend".into(),
             ));
         };
-        let canonical_root = root_dir.canonicalize().map_err(|e| {
-            OffuttError::Storage(format!(
-                "storage root '{}' not accessible: {e}",
-                root_dir.display()
-            ))
-        })?;
+        let canonical_root = root_dir
+            .canonicalize()
+            .map_err(|e| OffuttError::Storage(format!("storage root '{}' not accessible: {e}", root_dir.display())))?;
         let candidate = canonical_root.join(filename);
-        let canonical_file = candidate.canonicalize().map_err(|_| {
-            OffuttError::Storage(format!("payload '{filename}' not found in storage"))
-        })?;
+        let canonical_file = candidate
+            .canonicalize()
+            .map_err(|_| OffuttError::Storage(format!("payload '{filename}' not found in storage")))?;
         if !canonical_file.starts_with(&canonical_root) {
             return Err(OffuttError::InvalidFilename(
                 "resolved path escaped storage root".into(),
@@ -132,12 +127,12 @@ impl StorageBackend {
             return Ok(format!("{}/{}", cdn.trim_end_matches('/'), object_key));
         }
 
-        let access_key = access_key_id.as_deref().ok_or_else(|| {
-            OffuttError::Storage("missing access_key_id for private S3/R2 presigning".into())
-        })?;
-        let secret_key = secret_access_key.as_deref().ok_or_else(|| {
-            OffuttError::Storage("missing secret_access_key for private S3/R2 presigning".into())
-        })?;
+        let access_key = access_key_id
+            .as_deref()
+            .ok_or_else(|| OffuttError::Storage("missing access_key_id for private S3/R2 presigning".into()))?;
+        let secret_key = secret_access_key
+            .as_deref()
+            .ok_or_else(|| OffuttError::Storage("missing secret_access_key for private S3/R2 presigning".into()))?;
 
         presign_s3_get_url(
             endpoint,
@@ -182,11 +177,7 @@ pub fn presign_s3_get_url(
     let credential_scope = format!("{date_stamp}/{region}/s3/aws4_request");
     let credential = format!("{access_key_id}/{credential_scope}");
 
-    let encoded_key = object_key
-        .split('/')
-        .map(uri_encode)
-        .collect::<Vec<_>>()
-        .join("/");
+    let encoded_key = object_key.split('/').map(uri_encode).collect::<Vec<_>>().join("/");
     let canonical_uri = format!("/{}/{encoded_key}", uri_encode(bucket));
 
     let query_params = [
@@ -204,18 +195,13 @@ pub fn presign_s3_get_url(
 
     let canonical_headers = format!("host:{host}\n");
     let signed_headers = "host";
-    let canonical_request = format!(
-        "GET\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\nUNSIGNED-PAYLOAD"
-    );
+    let canonical_request =
+        format!("GET\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\nUNSIGNED-PAYLOAD");
 
     let canonical_hash = hex::encode(Sha256::digest(canonical_request.as_bytes()));
-    let string_to_sign =
-        format!("AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{canonical_hash}");
+    let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{canonical_hash}");
 
-    let k_date = hmac_sha256(
-        format!("AWS4{secret_access_key}").as_bytes(),
-        date_stamp.as_bytes(),
-    )?;
+    let k_date = hmac_sha256(format!("AWS4{secret_access_key}").as_bytes(), date_stamp.as_bytes())?;
     let k_region = hmac_sha256(&k_date, region.as_bytes())?;
     let k_service = hmac_sha256(&k_region, b"s3")?;
     let k_signing = hmac_sha256(&k_service, b"aws4_request")?;
@@ -227,8 +213,7 @@ pub fn presign_s3_get_url(
 }
 
 fn hmac_sha256(key: &[u8], data: &[u8]) -> Result<Vec<u8>> {
-    let mut mac = HmacSha256::new_from_slice(key)
-        .map_err(|e| OffuttError::Crypto(format!("HMAC key error: {e}")))?;
+    let mut mac = HmacSha256::new_from_slice(key).map_err(|e| OffuttError::Crypto(format!("HMAC key error: {e}")))?;
     mac.update(data);
     Ok(mac.finalize().into_bytes().to_vec())
 }
