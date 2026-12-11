@@ -5,9 +5,9 @@ use std::sync::atomic::Ordering;
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::header::{
-    ACCEPT_RANGES, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_SECURITY_POLICY,
-    CONTENT_TYPE, ETAG, LOCATION, RANGE, REFERRER_POLICY, RETRY_AFTER, STRICT_TRANSPORT_SECURITY,
-    X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+    ACCEPT_RANGES, AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE,
+    CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, LOCATION, RANGE, REFERRER_POLICY, RETRY_AFTER,
+    STRICT_TRANSPORT_SECURITY, WWW_AUTHENTICATE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -20,6 +20,8 @@ use offutt_core::omaha::{
 };
 use offutt_core::{validate_payload_filename, OffuttError, StorageBackend};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 use tower_http::set_header::SetResponseHeaderLayer;
@@ -55,6 +57,7 @@ struct ChannelLatestResponse {
     app_id: String,
     board: String,
     expires_at: String,
+    expired: bool,
     key_id: String,
     pqc_key_id: String,
     catalog_signature_ed25519: String,
@@ -239,8 +242,21 @@ async fn handle_channel_latest(
     State(state): State<AppState>,
     Path(channel_param): Path<String>,
 ) -> Response {
+    let now = Utc::now();
     let channel_name = normalize_channel_name(&channel_param);
     let loaded = state.catalog.read().await;
+    let expired = now > loaded.catalog.expires_at;
+    if state.enforce_catalog_expiry && expired {
+        return Response::builder()
+            .status(StatusCode::SERVICE_UNAVAILABLE)
+            .header(RETRY_AFTER, "300")
+            .header(CACHE_CONTROL, "no-store")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"error":"signed catalog expired; refusing to serve potentially frozen metadata"}"#,
+            ))
+            .unwrap();
+    }
 
     let Some(channel) = loaded.catalog.channels.get(&channel_name) else {
         return (
@@ -278,6 +294,7 @@ async fn handle_channel_latest(
         app_id: loaded.catalog.app_id.clone(),
         board: loaded.catalog.board.clone(),
         expires_at: loaded.catalog.expires_at.to_rfc3339(),
+        expired,
         key_id: loaded.envelope.key_id.clone(),
         pqc_key_id: loaded.envelope.pqc_key_id.clone(),
         catalog_signature_ed25519: loaded.envelope.signature_ed25519.clone(),
@@ -290,7 +307,19 @@ async fn handle_channel_latest(
 }
 
 async fn handle_raw_catalog(State(state): State<AppState>) -> Response {
+    let now = Utc::now();
     let loaded = state.catalog.read().await;
+    if state.enforce_catalog_expiry && now > loaded.catalog.expires_at {
+        return Response::builder()
+            .status(StatusCode::SERVICE_UNAVAILABLE)
+            .header(RETRY_AFTER, "300")
+            .header(CACHE_CONTROL, "no-store")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"error":"signed catalog expired; refusing to serve potentially frozen metadata"}"#,
+            ))
+            .unwrap();
+    }
     (
         StatusCode::OK,
         [(CACHE_CONTROL, "no-cache")],
@@ -507,7 +536,34 @@ async fn handle_healthz(State(state): State<AppState>) -> Response {
     (status_code, [(CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }
 
-async fn handle_metrics(State(state): State<AppState>) -> Response {
+fn verify_metrics_bearer(headers: &HeaderMap, expected: &str) -> bool {
+    let Some(raw) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let Some(candidate) = raw
+        .trim()
+        .strip_prefix("Bearer ")
+        .or_else(|| raw.trim().strip_prefix("bearer "))
+        .map(str::trim)
+    else {
+        return false;
+    };
+    let expected_hash = Sha256::digest(expected.as_bytes());
+    let candidate_hash = Sha256::digest(candidate.as_bytes());
+    bool::from(expected_hash.ct_eq(&candidate_hash))
+}
+
+async fn handle_metrics(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(ref expected_token) = state.metrics_bearer_token {
+        if !verify_metrics_bearer(&headers, expected_token) {
+            return Response::builder()
+                .status(StatusCode::UNAUTHORIZED)
+                .header(WWW_AUTHENTICATE, "Bearer realm=\"offutt-metrics\"")
+                .header(CACHE_CONTROL, "no-store")
+                .body(Body::from("Bearer authentication required for /metrics"))
+                .unwrap();
+        }
+    }
     let now = Utc::now();
     let loaded = state.catalog.read().await;
     let valid = i32::from(!(state.enforce_catalog_expiry && now > loaded.catalog.expires_at));

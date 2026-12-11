@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 pub mod catalog;
 pub mod crypto;
 pub mod error;

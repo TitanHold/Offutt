@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
@@ -7,7 +9,9 @@ use offutt_server::build_router;
 use offutt_server::config::OffuttConfig;
 use offutt_server::state::{load_and_verify_catalog, AppState};
 use tokio::net::TcpListener;
-use tracing::{error, info};
+#[cfg(unix)]
+use tracing::error;
+use tracing::info;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -65,7 +69,8 @@ async fn main() -> Result<()> {
         pqc_verifying_key,
         config.security.enforce_catalog_expiry,
         config.security.max_omaha_body_bytes,
-    );
+    )
+    .with_metrics_bearer_token(config.security.metrics_bearer_token.clone());
 
     #[cfg(unix)]
     {

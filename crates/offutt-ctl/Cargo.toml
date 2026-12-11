@@ -13,7 +13,7 @@ chrono.workspace = true
 clap.workspace = true
 ed25519-dalek.workspace = true
 fips204.workspace = true
-offutt-core = { path = "../offutt-core" }
+offutt-core = { path = "../offutt-core", version = "0.1.0" }
 rsa.workspace = true
 serde.workspace = true
 serde_json.workspace = true

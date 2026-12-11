@@ -39,6 +39,7 @@ pub struct AppState {
     pub pqc_verifying_key: ml_dsa_87::PublicKey,
     pub enforce_catalog_expiry: bool,
     pub max_omaha_body_bytes: usize,
+    pub metrics_bearer_token: Option<String>,
     pub metrics: Arc<ServerMetrics>,
 }
 
@@ -58,8 +59,21 @@ impl AppState {
             pqc_verifying_key,
             enforce_catalog_expiry,
             max_omaha_body_bytes,
+            metrics_bearer_token: None,
             metrics: Arc::new(ServerMetrics::default()),
         }
+    }
+
+    pub fn with_metrics_bearer_token(mut self, token: Option<String>) -> Self {
+        self.metrics_bearer_token = token.and_then(|t| {
+            let trimmed = t.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        });
+        self
     }
 
     pub async fn reload_catalog(&self, catalog_path: &Path) -> Result<u64> {

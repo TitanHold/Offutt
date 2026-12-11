@@ -2,6 +2,9 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static FIXTURE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
@@ -35,9 +38,10 @@ impl Drop for TestFixture {
 
 fn build_fixture(expired: bool) -> TestFixture {
     let uniq = format!(
-        "offutt-int-test-{}-{}",
+        "offutt-int-test-{}-{}-{}",
         std::process::id(),
-        Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        Utc::now().timestamp_nanos_opt().unwrap_or(0),
+        FIXTURE_SEQ.fetch_add(1, Ordering::Relaxed)
     );
     let temp_dir = std::env::temp_dir().join(uniq);
     let payloads_dir = temp_dir.join("payloads");
@@ -382,6 +386,7 @@ async fn expired_catalog_returns_503() {
     assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
 
     let health_resp = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method("GET")
@@ -392,6 +397,81 @@ async fn expired_catalog_returns_503() {
         .await
         .unwrap();
     assert_eq!(health_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let latest_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/channels/stable/latest")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(latest_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let cat_resp = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/catalog.json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cat_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn metrics_bearer_token_blocks_unauthenticated_requests_when_configured() {
+    let fixture = build_fixture(false);
+    let gated_state = fixture
+        .app_state
+        .clone()
+        .with_metrics_bearer_token(Some("secret-prom-token".into()));
+    let app = build_router(gated_state);
+
+    let unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let wrong = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/metrics")
+                .header(header::AUTHORIZATION, "Bearer wrong-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+
+    let ok = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/metrics")
+                .header(header::AUTHORIZATION, "Bearer secret-prom-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
 }
 
 #[tokio::test]
