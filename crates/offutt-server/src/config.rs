@@ -60,6 +60,8 @@ pub struct SecuritySection {
     pub max_omaha_body_bytes: usize,
     #[serde(default = "default_enforce_catalog_expiry")]
     pub enforce_catalog_expiry: bool,
+    #[serde(default)]
+    pub metrics_bearer_token: Option<String>,
 }
 
 impl Default for SecuritySection {
@@ -67,6 +69,7 @@ impl Default for SecuritySection {
         Self {
             max_omaha_body_bytes: default_max_omaha_body_bytes(),
             enforce_catalog_expiry: default_enforce_catalog_expiry(),
+            metrics_bearer_token: None,
         }
     }
 }
@@ -136,6 +139,12 @@ impl OffuttConfig {
         if let Ok(v) = std::env::var("OFFUTT_S3_SECRET_ACCESS_KEY") {
             if !v.trim().is_empty() {
                 self.storage.s3_secret_access_key = Some(v);
+            }
+        }
+        if let Ok(v) = std::env::var("OFFUTT_METRICS_BEARER_TOKEN") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                self.security.metrics_bearer_token = Some(trimmed.to_string());
             }
         }
     }

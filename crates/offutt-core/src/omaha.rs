@@ -11,6 +11,7 @@ use crate::storage::StorageBackend;
 use crate::version::ReleaseVersion;
 
 pub const MAX_OMAHA_REQUEST_BYTES: usize = 64 * 1024;
+pub const MAX_OMAHA_APPS: usize = 16;
 const MAX_XML_DEPTH: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,7 +88,19 @@ pub fn parse_omaha_request(xml: &str) -> Result<OmahaRequest> {
                         "XML nesting exceeds maximum depth".into(),
                     ));
                 }
-                let tag = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let tag = e.name().as_ref().to_owned();
+                if tag == "app" {
+                    if current_app.is_some() {
+                        return Err(OffuttError::InvalidOmahaXml(
+                            "nested <app> elements are prohibited".into(),
+                        ));
+                    }
+                    if apps.len() >= MAX_OMAHA_APPS {
+                        return Err(OffuttError::InvalidOmahaXml(format!(
+                            "request exceeds maximum of {MAX_OMAHA_APPS} <app> elements"
+                        )));
+                    }
+                }
                 handle_element_attrs(
                     &tag,
                     &e,
@@ -105,8 +118,20 @@ pub fn parse_omaha_request(xml: &str) -> Result<OmahaRequest> {
                         "XML nesting exceeds maximum depth".into(),
                     ));
                 }
-                let tag = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let tag = e.name().as_ref().to_owned();
                 let was_app = tag == "app";
+                if was_app {
+                    if current_app.is_some() {
+                        return Err(OffuttError::InvalidOmahaXml(
+                            "nested <app> elements are prohibited".into(),
+                        ));
+                    }
+                    if apps.len() >= MAX_OMAHA_APPS {
+                        return Err(OffuttError::InvalidOmahaXml(format!(
+                            "request exceeds maximum of {MAX_OMAHA_APPS} <app> elements"
+                        )));
+                    }
+                }
                 handle_element_attrs(
                     &tag,
                     &e,
@@ -125,7 +150,7 @@ pub fn parse_omaha_request(xml: &str) -> Result<OmahaRequest> {
             }
             Ok(Event::End(e)) => {
                 depth = depth.saturating_sub(1);
-                if e.name().as_ref() == b"app" {
+                if e.name().as_ref() == "app" {
                     if let Some(app) = current_app.take() {
                         apps.push(app);
                     }
@@ -182,13 +207,13 @@ fn handle_element_attrs(
             for attr in e.attributes() {
                 let attr = attr.map_err(|err| OffuttError::InvalidOmahaXml(err.to_string()))?;
                 let val = attr
-                    .unescape_value()
+                    .normalized_value(quick_xml::XmlVersion::Explicit1_0)
                     .map_err(|err| OffuttError::InvalidOmahaXml(err.to_string()))?
                     .into_owned();
                 match attr.key.as_ref() {
-                    b"protocol" => *protocol = Some(val),
-                    b"updater" => *updater = Some(val),
-                    b"updaterversion" => *updater_version = Some(val),
+                    "protocol" => *protocol = Some(val),
+                    "updater" => *updater = Some(val),
+                    "updaterversion" => *updater_version = Some(val),
                     _ => {}
                 }
             }
@@ -197,12 +222,12 @@ fn handle_element_attrs(
             for attr in e.attributes() {
                 let attr = attr.map_err(|err| OffuttError::InvalidOmahaXml(err.to_string()))?;
                 let val = attr
-                    .unescape_value()
+                    .normalized_value(quick_xml::XmlVersion::Explicit1_0)
                     .map_err(|err| OffuttError::InvalidOmahaXml(err.to_string()))?
                     .into_owned();
                 match attr.key.as_ref() {
-                    b"platform" => *os_platform = Some(val),
-                    b"version" => *os_version = Some(val),
+                    "platform" => *os_platform = Some(val),
+                    "version" => *os_version = Some(val),
                     _ => {}
                 }
             }
@@ -218,16 +243,16 @@ fn handle_element_attrs(
             for attr in e.attributes() {
                 let attr = attr.map_err(|err| OffuttError::InvalidOmahaXml(err.to_string()))?;
                 let val = attr
-                    .unescape_value()
+                    .normalized_value(quick_xml::XmlVersion::Explicit1_0)
                     .map_err(|err| OffuttError::InvalidOmahaXml(err.to_string()))?
                     .into_owned();
                 match attr.key.as_ref() {
-                    b"appid" => app_id = Some(val),
-                    b"version" => version = Some(val),
-                    b"track" => track = Some(val),
-                    b"board" => board = Some(val),
-                    b"cohort" => cohort = Some(val),
-                    b"delta_okay" => {
+                    "appid" => app_id = Some(val),
+                    "version" => version = Some(val),
+                    "track" => track = Some(val),
+                    "board" => board = Some(val),
+                    "cohort" => cohort = Some(val),
+                    "delta_okay" => {
                         delta_okay = val.eq_ignore_ascii_case("true") || val == "1";
                     }
                     _ => {}
@@ -650,6 +675,20 @@ mod tests {
 
         let dtd = r#"<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><request protocol="3.0"><app appid="a" version="1"><updatecheck/></app></request>"#;
         assert!(parse_omaha_request(dtd).is_err());
+
+        // Reject nested <app> elements
+        let nested = r#"<request protocol="3.0"><app appid="a" version="1"><updatecheck/><app appid="b" version="1"/></app></request>"#;
+        assert!(parse_omaha_request(nested).is_err());
+
+        // Reject requests exceeding MAX_OMAHA_APPS
+        let mut many = String::from(r#"<request protocol="3.0">"#);
+        for i in 0..=MAX_OMAHA_APPS {
+            many.push_str(&format!(
+                r#"<app appid="a{i}" version="1"><updatecheck/></app>"#
+            ));
+        }
+        many.push_str("</request>");
+        assert!(parse_omaha_request(&many).is_err());
     }
 
     #[test]

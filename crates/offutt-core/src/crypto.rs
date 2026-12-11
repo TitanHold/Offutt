@@ -1,4 +1,4 @@
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
 
@@ -8,11 +8,11 @@ use ed25519_dalek::pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePrivateKey, 
 use ed25519_dalek::{Signature as Ed25519Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use fips204::ml_dsa_87;
 use fips204::traits::{SerDes, Signer as MlDsaSigner, Verifier as MlDsaVerifier};
-use rand::rngs::OsRng;
 use rsa::pkcs1::{DecodeRsaPrivateKey, DecodeRsaPublicKey};
 use rsa::pkcs8::LineEnding;
-use rsa::{Pkcs1v15Sign, RsaPrivateKey, RsaPublicKey};
+use rsa::{Pkcs1v15Sign, PrivateKey as RsaPrivateKey, PublicKey as RsaPublicKey};
 use sha2::{Digest, Sha256, Sha512};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::{OffuttError, Result};
 
@@ -43,8 +43,9 @@ pub struct FileDigest {
 }
 
 pub fn generate_ed25519_keypair() -> (SigningKey, VerifyingKey) {
-    let mut csprng = OsRng;
-    let signing_key = SigningKey::generate(&mut csprng);
+    let mut secret = Zeroizing::new([0u8; 32]);
+    rand::fill(&mut *secret);
+    let signing_key = SigningKey::from_bytes(&secret);
     let verifying_key = signing_key.verifying_key();
     (signing_key, verifying_key)
 }
@@ -68,7 +69,7 @@ pub fn save_ed25519_keys(
 }
 
 pub fn load_ed25519_signing_key(path: &Path) -> Result<SigningKey> {
-    let pem = fs::read_to_string(path)?;
+    let pem = Zeroizing::new(fs::read_to_string(path)?);
     SigningKey::from_pkcs8_pem(&pem)
         .map_err(|e| OffuttError::Crypto(format!("failed to parse Ed25519 private key: {e}")))
 }
@@ -117,9 +118,14 @@ pub fn save_mldsa87_keys(
     private_path: &Path,
     public_path: &Path,
 ) -> Result<()> {
-    let priv_bytes = private_key.clone().into_bytes();
+    let mut priv_bytes = private_key.clone().into_bytes();
     let pub_bytes = public_key.clone().into_bytes();
-    let priv_armored = encode_armored_pem(MLDSA87_PRIV_BEGIN, MLDSA87_PRIV_END, &priv_bytes);
+    let priv_armored = Zeroizing::new(encode_armored_pem(
+        MLDSA87_PRIV_BEGIN,
+        MLDSA87_PRIV_END,
+        &priv_bytes,
+    ));
+    priv_bytes.zeroize();
     let pub_armored = encode_armored_pem(MLDSA87_PUB_BEGIN, MLDSA87_PUB_END, &pub_bytes);
 
     write_secret_file(private_path, priv_armored.as_bytes())?;
@@ -128,16 +134,22 @@ pub fn save_mldsa87_keys(
 }
 
 pub fn load_mldsa87_private_key(path: &Path) -> Result<ml_dsa_87::PrivateKey> {
-    let pem = fs::read_to_string(path)?;
-    let raw = decode_armored_pem(&pem, MLDSA87_PRIV_BEGIN, MLDSA87_PRIV_END)?;
-    let arr: [u8; ml_dsa_87::SK_LEN] = raw.try_into().map_err(|_| {
-        OffuttError::Crypto(format!(
+    let pem = Zeroizing::new(fs::read_to_string(path)?);
+    let mut raw = decode_armored_pem(&pem, MLDSA87_PRIV_BEGIN, MLDSA87_PRIV_END)?;
+    if raw.len() != ml_dsa_87::SK_LEN {
+        raw.zeroize();
+        return Err(OffuttError::Crypto(format!(
             "invalid ML-DSA-87 private key length (expected {} bytes)",
             ml_dsa_87::SK_LEN
-        ))
-    })?;
-    ml_dsa_87::PrivateKey::try_from_bytes(arr)
-        .map_err(|e| OffuttError::Crypto(format!("failed to parse ML-DSA-87 private key: {e}")))
+        )));
+    }
+    let mut arr = [0u8; ml_dsa_87::SK_LEN];
+    arr.copy_from_slice(&raw);
+    raw.zeroize();
+    let res = ml_dsa_87::PrivateKey::try_from_bytes(arr)
+        .map_err(|e| OffuttError::Crypto(format!("failed to parse ML-DSA-87 private key: {e}")));
+    arr.zeroize();
+    res
 }
 
 pub fn load_mldsa87_public_key(path: &Path) -> Result<ml_dsa_87::PublicKey> {
@@ -201,8 +213,7 @@ pub fn generate_rsa_keypair(bits: usize) -> Result<(RsaPrivateKey, RsaPublicKey)
             "RSA key size {bits} is too small; minimum is 4096 bits"
         )));
     }
-    let mut rng = OsRng;
-    let priv_key = RsaPrivateKey::new(&mut rng, bits)
+    let priv_key = RsaPrivateKey::new(&mut rand::rng(), bits)
         .map_err(|e| OffuttError::Crypto(format!("RSA keygen failed: {e}")))?;
     let pub_key = priv_key.to_public_key();
     Ok((priv_key, pub_key))
@@ -227,7 +238,7 @@ pub fn save_rsa_keys(
 }
 
 pub fn load_rsa_private_key(path: &Path) -> Result<RsaPrivateKey> {
-    let pem = fs::read_to_string(path)?;
+    let pem = Zeroizing::new(fs::read_to_string(path)?);
     RsaPrivateKey::from_pkcs8_pem(&pem)
         .or_else(|_| RsaPrivateKey::from_pkcs1_pem(&pem))
         .map_err(|e| OffuttError::Crypto(format!("failed to parse RSA private key: {e}")))
@@ -607,6 +618,7 @@ fn write_secret_file(path: &Path, contents: &[u8]) -> Result<()> {
     }
     #[cfg(unix)]
     {
+        use std::fs::OpenOptions;
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
         let mut f = OpenOptions::new()

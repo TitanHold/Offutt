@@ -3,10 +3,10 @@
 FROM rust:1.100-bookworm AS builder
 WORKDIR /build
 
-COPY Cargo.toml Cargo.lock* ./
+COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
-RUN cargo build --release --bin offutt-server --bin offutt-ctl
+RUN cargo build --release --locked --bin offutt-server --bin offutt-ctl
 
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update \

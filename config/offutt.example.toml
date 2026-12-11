@@ -29,3 +29,5 @@ local_dir = "/var/lib/offutt/payloads"
 [security]
 max_omaha_body_bytes = 65536
 enforce_catalog_expiry = true
+# Optional Bearer token required for GET /metrics (or set OFFUTT_METRICS_BEARER_TOKEN)
+# metrics_bearer_token = "replace-with-random-secret"
