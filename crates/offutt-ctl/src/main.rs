@@ -47,7 +47,7 @@ enum Commands {
         rsa_bits: usize,
     },
 
-    /// Initialize an empty hybrid-signed release catalog (epoch 1, schema v2).
+    /// Initialize an empty hybrid-signed release catalog (epoch 1, schema v3).
     InitCatalog {
         #[arg(long, default_value = DEFAULT_APP_ID)]
         app_id: String,

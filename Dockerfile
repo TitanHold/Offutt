@@ -25,6 +25,6 @@ USER offutt
 EXPOSE 8080
 
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s \
-  CMD ["/bin/bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080"]
+  CMD ["/bin/bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /healthz HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n' >&3 && IFS= read -r status <&3 && [[ \"$status\" =~ ^HTTP/1\\.[01][[:space:]]+200([[:space:]]|$) ]]"]
 
 ENTRYPOINT ["/usr/local/bin/offutt-server", "/etc/offutt/offutt.toml"]

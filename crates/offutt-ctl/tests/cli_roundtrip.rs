@@ -239,3 +239,194 @@ fn keygen_publish_verify_roundtrip_and_failure_paths() {
         s(&ml_pub),
     ]);
 }
+
+struct TestCtrRng {
+    state: [u8; 32],
+    counter: u64,
+}
+
+impl TestCtrRng {
+    fn new(seed: &[u8]) -> Self {
+        use rsa::sha2::{Digest, Sha256};
+        Self {
+            state: Sha256::digest(seed).into(),
+            counter: 0,
+        }
+    }
+}
+
+impl rsa::rand_core::TryRng for TestCtrRng {
+    type Error = std::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        let mut buf = [0u8; 4];
+        self.try_fill_bytes(&mut buf)?;
+        Ok(u32::from_le_bytes(buf))
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        let mut buf = [0u8; 8];
+        self.try_fill_bytes(&mut buf)?;
+        Ok(u64::from_le_bytes(buf))
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        use rsa::sha2::{Digest, Sha256};
+        for chunk in dst.chunks_mut(32) {
+            let mut hasher = Sha256::new();
+            hasher.update(self.state);
+            hasher.update(self.counter.to_le_bytes());
+            self.counter += 1;
+            let block: [u8; 32] = hasher.finalize().into();
+            chunk.copy_from_slice(&block[..chunk.len()]);
+        }
+        Ok(())
+    }
+}
+
+impl rsa::rand_core::TryCryptoRng for TestCtrRng {}
+
+#[test]
+fn publish_sign_and_verify_reject_2048_bit_rsa_keys() {
+    use rsa::pkcs8::{EncodePrivateKey, EncodePublicKey, LineEnding};
+
+    let root = std::env::temp_dir().join(format!("offutt-ctl-rsa2048-{}", std::process::id()));
+    let _guard = Tmp(root.clone());
+    fs::create_dir_all(&root).unwrap();
+    let keys = root.join("keys");
+    let catalog = root.join("catalog.json");
+
+    ok(&["keygen", "--out-dir", s(&keys), "--rsa-bits", "4096"]);
+    let rsa4096_key = keys.join("update-payload-key.pem");
+    let rsa4096_pub = keys.join("update-payload-key.pub.pem");
+    let ed_key = keys.join("offutt-ed25519.key");
+    let ed_pub = keys.join("offutt-ed25519.pub");
+    let ml_key = keys.join("offutt-mldsa87.key");
+    let ml_pub = keys.join("offutt-mldsa87.pub");
+
+    let mut rng = TestCtrRng::new(b"offutt-cli-2048-bit-negative-test");
+    let rsa2048_sk = rsa::PrivateKey::new(&mut rng, 2048).unwrap();
+    let rsa2048_pk = rsa2048_sk.to_public_key();
+    let rsa2048_key_path = root.join("rsa2048.pem");
+    let rsa2048_pub_path = root.join("rsa2048.pub.pem");
+    fs::write(
+        &rsa2048_key_path,
+        rsa2048_sk.to_pkcs8_pem(LineEnding::LF).unwrap().as_bytes(),
+    )
+    .unwrap();
+    fs::write(
+        &rsa2048_pub_path,
+        rsa2048_pk.to_public_key_pem(LineEnding::LF).unwrap().as_bytes(),
+    )
+    .unwrap();
+
+    ok(&[
+        "init-catalog",
+        "--ed25519-key",
+        s(&ed_key),
+        "--mldsa87-key",
+        s(&ml_key),
+        "--mldsa87-pubkey",
+        s(&ml_pub),
+        "--rsa-pubkey",
+        s(&rsa4096_pub),
+        "--out",
+        s(&catalog),
+    ]);
+
+    let payload = root.join(format!("titaniumos-{VERSION}-full.bin"));
+    write_crau(&payload, 100, b"rsa2048-rejection-test-payload");
+
+    // 1. `sign-payload` rejects a 2048-bit RSA private key.
+    let sign_out = run(&[
+        "sign-payload",
+        "--file",
+        s(&payload),
+        "--rsa-key",
+        s(&rsa2048_key_path),
+        "--ed25519-key",
+        s(&ed_key),
+        "--mldsa87-key",
+        s(&ml_key),
+    ]);
+    assert!(
+        !sign_out.status.success(),
+        "sign-payload unexpectedly accepted 2048-bit RSA key"
+    );
+    let sign_err = String::from_utf8_lossy(&sign_out.stderr);
+    assert!(
+        sign_err.contains("4096") || sign_err.contains("too small"),
+        "unexpected sign-payload stderr: {sign_err}"
+    );
+
+    // 2. `publish` rejects a 2048-bit RSA private key.
+    let pub_out = run(&[
+        "publish",
+        "--catalog",
+        s(&catalog),
+        "--channel",
+        "alpha",
+        "--version",
+        VERSION,
+        "--file",
+        s(&payload),
+        "--rsa-key",
+        s(&rsa2048_key_path),
+        "--ed25519-key",
+        s(&ed_key),
+        "--mldsa87-key",
+        s(&ml_key),
+        "--mldsa87-pubkey",
+        s(&ml_pub),
+    ]);
+    assert!(
+        !pub_out.status.success(),
+        "publish unexpectedly accepted 2048-bit RSA key"
+    );
+    let pub_err = String::from_utf8_lossy(&pub_out.stderr);
+    assert!(
+        pub_err.contains("4096") || pub_err.contains("too small"),
+        "unexpected publish stderr: {pub_err}"
+    );
+
+    // 3. `verify-payload` rejects a 2048-bit RSA public key even when valid
+    //    Ed25519/ML-DSA-87 signatures exist.
+    let valid_signed_json = ok(&[
+        "sign-payload",
+        "--file",
+        s(&payload),
+        "--rsa-key",
+        s(&rsa4096_key),
+        "--ed25519-key",
+        s(&ed_key),
+        "--mldsa87-key",
+        s(&ml_key),
+    ]);
+    let summary: serde_json::Value = serde_json::from_str(&valid_signed_json).unwrap();
+    let verify_out = run(&[
+        "verify-payload",
+        "--file",
+        s(&payload),
+        "--rsa-pubkey",
+        s(&rsa2048_pub_path),
+        "--ed25519-pubkey",
+        s(&ed_pub),
+        "--mldsa87-pubkey",
+        s(&ml_pub),
+        "--metadata-sig",
+        summary["metadata_signature_rsa"].as_str().unwrap(),
+        "--payload-sig",
+        summary["payload_signature_ed25519"].as_str().unwrap(),
+        "--mldsa87-sig",
+        summary["payload_signature_ml_dsa_87"].as_str().unwrap(),
+    ]);
+    assert!(
+        !verify_out.status.success(),
+        "verify-payload unexpectedly accepted 2048-bit RSA public key"
+    );
+    let verify_err = String::from_utf8_lossy(&verify_out.stderr);
+    assert!(
+        verify_err.contains("4096") || verify_err.contains("too small"),
+        "unexpected verify-payload stderr: {verify_err}"
+    );
+}

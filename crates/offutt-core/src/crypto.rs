@@ -10,9 +10,10 @@ use fips204::ml_dsa_87;
 use fips204::traits::{SerDes, Signer as MlDsaSigner, Verifier as MlDsaVerifier};
 use rsa::pkcs1::{DecodeRsaPrivateKey, DecodeRsaPublicKey};
 use rsa::pkcs8::LineEnding;
+use rsa::traits::PublicKeyParts;
 use rsa::{Pkcs1v15Sign, PrivateKey as RsaPrivateKey, PublicKey as RsaPublicKey};
 use sha2::{Digest, Sha256, Sha512};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::error::{OffuttError, Result};
 
@@ -109,10 +110,9 @@ pub fn save_mldsa87_keys(
     private_path: &Path,
     public_path: &Path,
 ) -> Result<()> {
-    let mut priv_bytes = private_key.clone().into_bytes();
+    let priv_bytes = Zeroizing::new(private_key.clone().into_bytes());
     let pub_bytes = public_key.clone().into_bytes();
-    let priv_armored = Zeroizing::new(encode_armored_pem(MLDSA87_PRIV_BEGIN, MLDSA87_PRIV_END, &priv_bytes));
-    priv_bytes.zeroize();
+    let priv_armored = encode_armored_pem(MLDSA87_PRIV_BEGIN, MLDSA87_PRIV_END, priv_bytes.as_slice());
     let pub_armored = encode_armored_pem(MLDSA87_PUB_BEGIN, MLDSA87_PUB_END, &pub_bytes);
 
     write_secret_file(private_path, priv_armored.as_bytes())?;
@@ -122,27 +122,23 @@ pub fn save_mldsa87_keys(
 
 pub fn load_mldsa87_private_key(path: &Path) -> Result<ml_dsa_87::PrivateKey> {
     let pem = Zeroizing::new(fs::read_to_string(path)?);
-    let mut raw = decode_armored_pem(&pem, MLDSA87_PRIV_BEGIN, MLDSA87_PRIV_END)?;
+    let raw = decode_armored_pem(&pem, MLDSA87_PRIV_BEGIN, MLDSA87_PRIV_END)?;
     if raw.len() != ml_dsa_87::SK_LEN {
-        raw.zeroize();
         return Err(OffuttError::Crypto(format!(
             "invalid ML-DSA-87 private key length (expected {} bytes)",
             ml_dsa_87::SK_LEN
         )));
     }
-    let mut arr = [0u8; ml_dsa_87::SK_LEN];
+    let mut arr = Zeroizing::new([0u8; ml_dsa_87::SK_LEN]);
     arr.copy_from_slice(&raw);
-    raw.zeroize();
-    let res = ml_dsa_87::PrivateKey::try_from_bytes(arr)
-        .map_err(|e| OffuttError::Crypto(format!("failed to parse ML-DSA-87 private key: {e}")));
-    arr.zeroize();
-    res
+    ml_dsa_87::PrivateKey::try_from_bytes(*arr)
+        .map_err(|e| OffuttError::Crypto(format!("failed to parse ML-DSA-87 private key: {e}")))
 }
 
 pub fn load_mldsa87_public_key(path: &Path) -> Result<ml_dsa_87::PublicKey> {
     let pem = fs::read_to_string(path)?;
     let raw = decode_armored_pem(&pem, MLDSA87_PUB_BEGIN, MLDSA87_PUB_END)?;
-    let arr: [u8; ml_dsa_87::PK_LEN] = raw.try_into().map_err(|_| {
+    let arr: [u8; ml_dsa_87::PK_LEN] = raw.as_slice().try_into().map_err(|_| {
         OffuttError::Crypto(format!(
             "invalid ML-DSA-87 public key length (expected {} bytes)",
             ml_dsa_87::PK_LEN
@@ -187,13 +183,20 @@ pub fn verify_mldsa87_b64(
 
 // --- RSA (ChromiumOS update_engine MetadataSignatureRsa compatibility) ---
 
-pub fn generate_rsa_keypair(bits: usize) -> Result<(RsaPrivateKey, RsaPublicKey)> {
+pub const MIN_RSA_BITS: usize = 4096;
+
+pub fn validate_rsa_key_bits(bits: usize) -> Result<()> {
     // docs/PQC.md: RSA-4096 minimum for MetadataSignatureRsa; RSA-2048 is prohibited.
-    if bits < 4096 {
+    if bits < MIN_RSA_BITS {
         return Err(OffuttError::Crypto(format!(
-            "RSA key size {bits} is too small; minimum is 4096 bits"
+            "RSA key size {bits} is too small; minimum is {MIN_RSA_BITS} bits"
         )));
     }
+    Ok(())
+}
+
+pub fn generate_rsa_keypair(bits: usize) -> Result<(RsaPrivateKey, RsaPublicKey)> {
+    validate_rsa_key_bits(bits)?;
     let priv_key = RsaPrivateKey::new(&mut rand::rng(), bits)
         .map_err(|e| OffuttError::Crypto(format!("RSA keygen failed: {e}")))?;
     let pub_key = priv_key.to_public_key();
@@ -216,9 +219,11 @@ pub fn save_rsa_keys(private_key: &RsaPrivateKey, private_path: &Path, public_pa
 
 pub fn load_rsa_private_key(path: &Path) -> Result<RsaPrivateKey> {
     let pem = Zeroizing::new(fs::read_to_string(path)?);
-    RsaPrivateKey::from_pkcs8_pem(&pem)
+    let key = RsaPrivateKey::from_pkcs8_pem(&pem)
         .or_else(|_| RsaPrivateKey::from_pkcs1_pem(&pem))
-        .map_err(|e| OffuttError::Crypto(format!("failed to parse RSA private key: {e}")))
+        .map_err(|e| OffuttError::Crypto(format!("failed to parse RSA private key: {e}")))?;
+    validate_rsa_key_bits(key.size() * 8)?;
+    Ok(key)
 }
 
 pub fn load_rsa_public_key(path: &Path) -> Result<RsaPublicKey> {
@@ -227,12 +232,15 @@ pub fn load_rsa_public_key(path: &Path) -> Result<RsaPublicKey> {
 }
 
 pub fn load_rsa_public_key_pem(pem: &str) -> Result<RsaPublicKey> {
-    RsaPublicKey::from_public_key_pem(pem)
+    let key = RsaPublicKey::from_public_key_pem(pem)
         .or_else(|_| RsaPublicKey::from_pkcs1_pem(pem))
-        .map_err(|e| OffuttError::Crypto(format!("failed to parse RSA public key: {e}")))
+        .map_err(|e| OffuttError::Crypto(format!("failed to parse RSA public key: {e}")))?;
+    validate_rsa_key_bits(key.size() * 8)?;
+    Ok(key)
 }
 
 pub fn sign_rsa_sha256_digest_b64(private_key: &RsaPrivateKey, sha256_digest: &[u8; 32]) -> Result<String> {
+    validate_rsa_key_bits(private_key.size() * 8)?;
     let sig = private_key
         .sign(Pkcs1v15Sign::new::<Sha256>(), sha256_digest)
         .map_err(|e| OffuttError::Crypto(format!("RSA signing failed: {e}")))?;
@@ -244,6 +252,7 @@ pub fn verify_rsa_sha256_digest_b64(
     sha256_digest: &[u8; 32],
     signature_b64: &str,
 ) -> Result<()> {
+    validate_rsa_key_bits(public_key.size() * 8)?;
     let sig = BASE64
         .decode(signature_b64.trim())
         .map_err(|e| OffuttError::InvalidSignature(format!("invalid RSA base64 signature: {e}")))?;
@@ -527,9 +536,11 @@ pub fn freshness_message(app_id: &str, board: &str, epoch: u64, expires_at_unix:
     Ok(msg)
 }
 
-fn encode_armored_pem(begin: &str, end: &str, bytes: &[u8]) -> String {
-    let b64 = BASE64.encode(bytes);
-    let mut out = String::with_capacity(begin.len() + end.len() + b64.len() + b64.len() / 64 + 8);
+fn encode_armored_pem(begin: &str, end: &str, bytes: &[u8]) -> Zeroizing<String> {
+    let b64 = Zeroizing::new(BASE64.encode(bytes));
+    let mut out = Zeroizing::new(String::with_capacity(
+        begin.len() + end.len() + b64.len() + b64.len() / 64 + 8,
+    ));
     out.push_str(begin);
     out.push('\n');
     for chunk in b64.as_bytes().chunks(64) {
@@ -541,7 +552,7 @@ fn encode_armored_pem(begin: &str, end: &str, bytes: &[u8]) -> String {
     out
 }
 
-fn decode_armored_pem(pem: &str, begin: &str, end: &str) -> Result<Vec<u8>> {
+fn decode_armored_pem(pem: &str, begin: &str, end: &str) -> Result<Zeroizing<Vec<u8>>> {
     let start_idx = pem
         .find(begin)
         .ok_or_else(|| OffuttError::Crypto(format!("missing PEM header '{begin}'")))?;
@@ -549,12 +560,15 @@ fn decode_armored_pem(pem: &str, begin: &str, end: &str) -> Result<Vec<u8>> {
     let end_rel = pem[body_start..]
         .find(end)
         .ok_or_else(|| OffuttError::Crypto(format!("missing PEM footer '{end}'")))?;
-    let body: String = pem[body_start..body_start + end_rel]
-        .chars()
-        .filter(|c| !c.is_ascii_whitespace())
-        .collect();
+    let body = Zeroizing::new(
+        pem[body_start..body_start + end_rel]
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect::<String>(),
+    );
     BASE64
-        .decode(body)
+        .decode(body.as_str())
+        .map(Zeroizing::new)
         .map_err(|e| OffuttError::Crypto(format!("invalid armored Base64 body: {e}")))
 }
 
@@ -568,13 +582,14 @@ fn write_secret_file(path: &Path, contents: &[u8]) -> Result<()> {
     {
         use std::fs::OpenOptions;
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let mut f = OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
             .mode(0o600)
             .open(path)?;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         f.write_all(contents)?;
         f.sync_all()?;
     }
@@ -784,6 +799,102 @@ mod tests {
         let (pqc_pk, pqc_sk) = generate_mldsa87_keypair().unwrap();
         let pqc_sig = sign_payload_mldsa87(&pqc_sk, &digest).unwrap();
         verify_payload_mldsa87(&pqc_pk, &digest, &pqc_sig).unwrap();
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rsa_rejects_2048_bit_keys_across_load_sign_and_verify() {
+        use rsa::pkcs1::{EncodeRsaPrivateKey, EncodeRsaPublicKey};
+        use rsa::pkcs8::{EncodePrivateKey, EncodePublicKey};
+
+        assert_eq!(MIN_RSA_BITS, 4096);
+        assert!(validate_rsa_key_bits(4096).is_ok());
+        assert!(matches!(validate_rsa_key_bits(4095), Err(OffuttError::Crypto(_))));
+        assert!(matches!(validate_rsa_key_bits(2048), Err(OffuttError::Crypto(_))));
+
+        let dir = std::env::temp_dir().join(format!("offutt-rsa2048-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let sk = RsaPrivateKey::new(&mut rand::rng(), 2048).unwrap();
+        let pk = sk.to_public_key();
+
+        let pkcs8_priv_path = dir.join("rsa2048-pkcs8.pem");
+        let pkcs1_priv_path = dir.join("rsa2048-pkcs1.pem");
+        let spki_pub_path = dir.join("rsa2048-spki.pub.pem");
+        let pkcs1_pub_path = dir.join("rsa2048-pkcs1.pub.pem");
+
+        let pkcs8_priv_pem = sk.to_pkcs8_pem(LineEnding::LF).unwrap();
+        let pkcs1_priv_pem = sk.to_pkcs1_pem(LineEnding::LF).unwrap();
+        let spki_pub_pem = pk.to_public_key_pem(LineEnding::LF).unwrap();
+        let pkcs1_pub_pem = pk.to_pkcs1_pem(LineEnding::LF).unwrap();
+
+        fs::write(&pkcs8_priv_path, pkcs8_priv_pem.as_bytes()).unwrap();
+        fs::write(&pkcs1_priv_path, pkcs1_priv_pem.as_bytes()).unwrap();
+        fs::write(&spki_pub_path, spki_pub_pem.as_bytes()).unwrap();
+        fs::write(&pkcs1_pub_path, pkcs1_pub_pem.as_bytes()).unwrap();
+
+        assert!(matches!(
+            load_rsa_private_key(&pkcs8_priv_path),
+            Err(OffuttError::Crypto(_))
+        ));
+        assert!(matches!(
+            load_rsa_private_key(&pkcs1_priv_path),
+            Err(OffuttError::Crypto(_))
+        ));
+        assert!(matches!(
+            load_rsa_public_key(&spki_pub_path),
+            Err(OffuttError::Crypto(_))
+        ));
+        assert!(matches!(
+            load_rsa_public_key(&pkcs1_pub_path),
+            Err(OffuttError::Crypto(_))
+        ));
+        assert!(matches!(
+            load_rsa_public_key_pem(&spki_pub_pem),
+            Err(OffuttError::Crypto(_))
+        ));
+        assert!(matches!(
+            load_rsa_public_key_pem(&pkcs1_pub_pem),
+            Err(OffuttError::Crypto(_))
+        ));
+
+        let digest = [0x42u8; 32];
+        assert!(matches!(
+            sign_rsa_sha256_digest_b64(&sk, &digest),
+            Err(OffuttError::Crypto(_))
+        ));
+
+        // Even a mathematically valid signature made with a 2048-bit key must be rejected.
+        let raw_sig = sk.sign(Pkcs1v15Sign::new::<Sha256>(), &digest).unwrap();
+        let sig_b64 = BASE64.encode(raw_sig);
+        assert!(matches!(
+            verify_rsa_sha256_digest_b64(&pk, &digest, &sig_b64),
+            Err(OffuttError::Crypto(_))
+        ));
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_secret_file_tightens_existing_0644_to_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("offutt-secret-perm-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let secret_path = dir.join("secret.key");
+        fs::write(&secret_path, b"stale-world-readable").unwrap();
+        fs::set_permissions(&secret_path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(fs::metadata(&secret_path).unwrap().permissions().mode() & 0o777, 0o644);
+
+        write_secret_file(&secret_path, b"fresh-secret-material").unwrap();
+
+        assert_eq!(fs::metadata(&secret_path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read(&secret_path).unwrap(), b"fresh-secret-material");
 
         fs::remove_dir_all(&dir).unwrap();
     }
