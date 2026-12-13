@@ -84,7 +84,7 @@ When an update is available, `<action>` includes both ChromiumOS `update_engine`
 
 - `GET /api/v1/channels` — Channel summary, `latest_version`, `min_allowed_version`, catalog `epoch`, `key_id`, `pqc_key_id`, and `expires_at`.
 - `GET /api/v1/channels/{channel}/latest` — Latest release artifact metadata (including `sha512_hex`, `payload_signature_ml_dsa_87`) and dual catalog signatures (`catalog_signature_ed25519`, `catalog_signature_ml_dsa_87`, `key_id`, `pqc_key_id`).
-- `GET /api/v1/catalog.json` — Raw schema v2 `SignedCatalogEnvelope` for independent auditors and mirrors.
+- `GET /api/v1/catalog.json` — Raw schema v3 `SignedCatalogEnvelope` for independent auditors and mirrors.
 - `GET /payloads/{filename}` — Content-verified payload download with `ETag`, `Cache-Control: immutable`, and HTTP `Range` byte-serving (or `302 Found` to Cloudflare R2 / AWS S3 SigV4 presigned URLs).
 - `GET /healthz` — Liveness & catalog expiry status (`200` healthy / `503` expired).
 - `GET /metrics` — Prometheus exposition metrics (aggregate counters only).

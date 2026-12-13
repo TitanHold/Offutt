@@ -86,7 +86,10 @@ impl AppState {
         ) {
             Ok(candidate) => {
                 let mut guard = self.catalog.write().await;
-                validate_epoch_monotonic(guard.catalog.epoch, candidate.catalog.epoch)?;
+                if let Err(err) = validate_epoch_monotonic(guard.catalog.epoch, candidate.catalog.epoch) {
+                    self.metrics.catalog_reload_errors_total.fetch_add(1, Ordering::Relaxed);
+                    return Err(err.into());
+                }
                 let new_epoch = candidate.catalog.epoch;
                 *guard = candidate;
                 self.metrics.catalog_reloads_total.fetch_add(1, Ordering::Relaxed);
@@ -134,4 +137,74 @@ pub fn find_payload_in_catalog<'a>(catalog: &'a Catalog, filename: &str) -> Opti
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration;
+    use offutt_core::catalog::{sign_catalog, DEFAULT_APP_ID, DEFAULT_BOARD};
+    use offutt_core::crypto::{generate_ed25519_keypair, generate_mldsa87_keypair};
+    use std::path::PathBuf;
+
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn reload_catalog_increments_error_metric_on_epoch_regression() {
+        let dir = std::env::temp_dir().join(format!(
+            "offutt-state-reload-test-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let _guard = TempDirGuard(dir.clone());
+
+        let (ed_sk, ed_vk) = generate_ed25519_keypair();
+        let (pqc_pk, pqc_sk) = generate_mldsa87_keypair().unwrap();
+        let now = Utc::now();
+
+        let mut active_catalog = Catalog::empty(
+            DEFAULT_APP_ID.into(),
+            DEFAULT_BOARD.into(),
+            "PUBLIC_KEY_PLACEHOLDER".into(),
+            now - Duration::hours(1),
+            now + Duration::hours(24),
+        );
+        active_catalog.epoch = 5;
+        let active_env = sign_catalog(&active_catalog, &ed_sk, &pqc_sk, &pqc_pk).unwrap();
+
+        let loaded = LoadedCatalog {
+            envelope: active_env,
+            catalog: active_catalog,
+            loaded_at: now,
+        };
+        let storage = StorageBackend::LocalFs {
+            root_dir: dir.clone(),
+            public_base_url: "https://offutt.ca".into(),
+        };
+        let state = AppState::new(loaded, storage, ed_vk, pqc_pk.clone(), true, 64 * 1024);
+
+        let mut regressed_catalog = Catalog::empty(
+            DEFAULT_APP_ID.into(),
+            DEFAULT_BOARD.into(),
+            "PUBLIC_KEY_PLACEHOLDER".into(),
+            now,
+            now + Duration::hours(24),
+        );
+        regressed_catalog.epoch = 4;
+        let regressed_env = sign_catalog(&regressed_catalog, &ed_sk, &pqc_sk, &pqc_pk).unwrap();
+        let candidate_path = dir.join("candidate-catalog.json");
+        fs::write(&candidate_path, serde_json::to_string_pretty(&regressed_env).unwrap()).unwrap();
+
+        let err = state.reload_catalog(&candidate_path).await.unwrap_err();
+        assert!(err.to_string().contains("epoch regression"), "unexpected error: {err}");
+        assert_eq!(state.metrics.catalog_reload_errors_total.load(Ordering::Relaxed), 1);
+        assert_eq!(state.metrics.catalog_reloads_total.load(Ordering::Relaxed), 0);
+        assert_eq!(state.catalog.read().await.catalog.epoch, 5);
+    }
 }

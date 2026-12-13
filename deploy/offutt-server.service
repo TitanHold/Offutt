@@ -18,8 +18,7 @@ PrivateTmp=yes
 PrivateDevices=yes
 ProtectSystem=strict
 ProtectHome=yes
-ReadOnlyPaths=/etc/offutt
-ReadWritePaths=/var/lib/offutt
+ReadOnlyPaths=-/etc/offutt /var/lib/offutt
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
@@ -34,8 +33,8 @@ SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources
 CapabilityBoundingSet=
 AmbientCapabilities=
-IPAddressDeny=any
-IPAddressAllow=any
+# Optional: restrict traffic to a reverse-proxy CIDR via a systemd drop-in
+# (e.g. `systemctl edit offutt-server`: IPAddressDeny=any / IPAddressAllow=127.0.0.1/8).
 
 [Install]
 WantedBy=multi-user.target

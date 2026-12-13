@@ -8,7 +8,7 @@ use crate::error::{OffuttError, Result};
 
 type HmacSha256 = Hmac<Sha256>;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum StorageBackend {
     LocalFs {
         root_dir: PathBuf,
@@ -25,6 +25,43 @@ pub enum StorageBackend {
         presign_ttl_secs: u64,
         server_base_url: String,
     },
+}
+
+impl std::fmt::Debug for StorageBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LocalFs {
+                root_dir,
+                public_base_url,
+            } => f
+                .debug_struct("LocalFs")
+                .field("root_dir", root_dir)
+                .field("public_base_url", public_base_url)
+                .finish(),
+            Self::S3R2 {
+                endpoint,
+                bucket,
+                region,
+                public_base_url,
+                access_key_id,
+                secret_access_key,
+                key_prefix,
+                presign_ttl_secs,
+                server_base_url,
+            } => f
+                .debug_struct("S3R2")
+                .field("endpoint", endpoint)
+                .field("bucket", bucket)
+                .field("region", region)
+                .field("public_base_url", public_base_url)
+                .field("access_key_id", access_key_id)
+                .field("secret_access_key", &secret_access_key.as_ref().map(|_| "<redacted>"))
+                .field("key_prefix", key_prefix)
+                .field("presign_ttl_secs", presign_ttl_secs)
+                .field("server_base_url", server_base_url)
+                .finish(),
+        }
+    }
 }
 
 pub fn validate_payload_filename(name: &str) -> Result<()> {
@@ -277,5 +314,40 @@ mod tests {
         let sig = url.split("X-Amz-Signature=").nth(1).unwrap();
         assert_eq!(sig.len(), 64);
         assert!(sig.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn debug_redacts_s3_secret_access_key() {
+        let secret = "super-secret-r2-key-do-not-leak";
+        let backend = StorageBackend::S3R2 {
+            endpoint: "https://example.r2.cloudflarestorage.com".into(),
+            bucket: "updates".into(),
+            region: "auto".into(),
+            public_base_url: None,
+            access_key_id: Some("AKIAEXAMPLE".into()),
+            secret_access_key: Some(secret.into()),
+            key_prefix: "amd64-titanium".into(),
+            presign_ttl_secs: 900,
+            server_base_url: "https://offutt.ca".into(),
+        };
+        let dbg = format!("{backend:?}");
+        assert!(!dbg.contains(secret), "secret leaked in Debug output: {dbg}");
+        assert!(dbg.contains("<redacted>"), "missing redaction marker: {dbg}");
+        assert!(dbg.contains("AKIAEXAMPLE"));
+
+        let no_secret = StorageBackend::S3R2 {
+            endpoint: "https://example.r2.cloudflarestorage.com".into(),
+            bucket: "updates".into(),
+            region: "auto".into(),
+            public_base_url: None,
+            access_key_id: None,
+            secret_access_key: None,
+            key_prefix: String::new(),
+            presign_ttl_secs: 900,
+            server_base_url: "https://offutt.ca".into(),
+        };
+        let dbg_none = format!("{no_secret:?}");
+        assert!(!dbg_none.contains("<redacted>"));
+        assert!(dbg_none.contains("secret_access_key: None"));
     }
 }

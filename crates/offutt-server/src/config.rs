@@ -40,7 +40,7 @@ pub struct CatalogSection {
     pub ml_dsa_87_pubkey_path: PathBuf,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct StorageSection {
     pub backend: String,
     pub local_dir: Option<PathBuf>,
@@ -54,7 +54,27 @@ pub struct StorageSection {
     pub s3_presign_ttl_secs: Option<u64>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+impl std::fmt::Debug for StorageSection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StorageSection")
+            .field("backend", &self.backend)
+            .field("local_dir", &self.local_dir)
+            .field("s3_endpoint", &self.s3_endpoint)
+            .field("s3_bucket", &self.s3_bucket)
+            .field("s3_region", &self.s3_region)
+            .field("s3_public_base_url", &self.s3_public_base_url)
+            .field("s3_access_key_id", &self.s3_access_key_id)
+            .field(
+                "s3_secret_access_key",
+                &self.s3_secret_access_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("s3_key_prefix", &self.s3_key_prefix)
+            .field("s3_presign_ttl_secs", &self.s3_presign_ttl_secs)
+            .finish()
+    }
+}
+
+#[derive(Clone, Deserialize)]
 pub struct SecuritySection {
     #[serde(default = "default_max_omaha_body_bytes")]
     pub max_omaha_body_bytes: usize,
@@ -62,6 +82,19 @@ pub struct SecuritySection {
     pub enforce_catalog_expiry: bool,
     #[serde(default)]
     pub metrics_bearer_token: Option<String>,
+}
+
+impl std::fmt::Debug for SecuritySection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecuritySection")
+            .field("max_omaha_body_bytes", &self.max_omaha_body_bytes)
+            .field("enforce_catalog_expiry", &self.enforce_catalog_expiry)
+            .field(
+                "metrics_bearer_token",
+                &self.metrics_bearer_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 impl Default for SecuritySection {
@@ -187,5 +220,46 @@ impl OffuttConfig {
             }
             other => anyhow::bail!("unsupported storage backend '{other}'"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_redacts_secrets_in_storage_and_security_sections() {
+        let s3_secret = "s3-secret-should-never-appear";
+        let metrics_token = "metrics-bearer-should-never-appear";
+
+        let storage = StorageSection {
+            backend: "s3".into(),
+            local_dir: None,
+            s3_endpoint: Some("https://example.r2.cloudflarestorage.com".into()),
+            s3_bucket: Some("updates".into()),
+            s3_region: Some("auto".into()),
+            s3_public_base_url: None,
+            s3_access_key_id: Some("AKIAEXAMPLE".into()),
+            s3_secret_access_key: Some(s3_secret.into()),
+            s3_key_prefix: None,
+            s3_presign_ttl_secs: Some(900),
+        };
+        let storage_dbg = format!("{storage:?}");
+        assert!(!storage_dbg.contains(s3_secret), "secret leaked: {storage_dbg}");
+        assert!(storage_dbg.contains("<redacted>"), "missing redaction: {storage_dbg}");
+
+        let security = SecuritySection {
+            max_omaha_body_bytes: 65536,
+            enforce_catalog_expiry: true,
+            metrics_bearer_token: Some(metrics_token.into()),
+        };
+        let security_dbg = format!("{security:?}");
+        assert!(!security_dbg.contains(metrics_token), "token leaked: {security_dbg}");
+        assert!(security_dbg.contains("<redacted>"), "missing redaction: {security_dbg}");
+
+        let empty_security = SecuritySection::default();
+        let empty_dbg = format!("{empty_security:?}");
+        assert!(!empty_dbg.contains("<redacted>"));
+        assert!(empty_dbg.contains("metrics_bearer_token: None"));
     }
 }
