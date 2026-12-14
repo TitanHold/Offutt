@@ -14,11 +14,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
-use offutt_core::catalog::{ReleaseEntry, normalize_channel_name};
+use offutt_core::catalog::{normalize_channel_name, ReleaseEntry};
 use offutt_core::omaha::{
-    FreshnessAttrs, OmahaAppOutcome, parse_omaha_request_with_limit, render_omaha_response, resolve_update,
+    parse_omaha_request_with_limit, render_omaha_response, resolve_update, FreshnessAttrs, OmahaAppOutcome,
 };
-use offutt_core::{OffuttError, StorageBackend, validate_payload_filename};
+use offutt_core::{validate_payload_filename, OffuttError, StorageBackend};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -26,7 +26,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 use tower_http::set_header::SetResponseHeaderLayer;
 
-use crate::state::{AppState, find_payload_in_catalog};
+use crate::state::{find_payload_in_catalog, AppState};
 
 #[derive(Serialize)]
 struct ChannelsSummaryResponse {

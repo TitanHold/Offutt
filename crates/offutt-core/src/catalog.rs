@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
-use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
 use chrono::{DateTime, Utc};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use fips204::ml_dsa_87;
@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
 use crate::crypto::{
-    CATALOG_MLDSA_CONTEXT, FRESHNESS_MLDSA_CONTEXT, ed25519_key_id, freshness_message, mldsa87_key_id,
-    sign_ed25519_b64, sign_mldsa87_b64, verify_ed25519_b64, verify_mldsa87_b64,
+    ed25519_key_id, freshness_message, mldsa87_key_id, sign_ed25519_b64, sign_mldsa87_b64, verify_ed25519_b64,
+    verify_mldsa87_b64, CATALOG_MLDSA_CONTEXT, FRESHNESS_MLDSA_CONTEXT,
 };
 use crate::error::{OffuttError, Result};
 use crate::storage::validate_payload_filename;

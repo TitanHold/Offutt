@@ -5,7 +5,7 @@ use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, Event};
 use quick_xml::{Reader, Writer};
 use sha2::{Digest, Sha256};
 
-use crate::catalog::{Catalog, PayloadArtifact, normalize_channel_name};
+use crate::catalog::{normalize_channel_name, Catalog, PayloadArtifact};
 use crate::error::{OffuttError, Result};
 use crate::storage::StorageBackend;
 use crate::version::ReleaseVersion;
@@ -568,7 +568,7 @@ pub fn render_omaha_response(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::catalog::{ChannelState, DEFAULT_APP_ID, DEFAULT_BOARD, ReleaseEntry};
+    use crate::catalog::{ChannelState, ReleaseEntry, DEFAULT_APP_ID, DEFAULT_BOARD};
     use chrono::Duration;
     use std::collections::BTreeMap;
     use std::path::PathBuf;

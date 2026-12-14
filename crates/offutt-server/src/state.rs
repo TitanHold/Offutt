@@ -1,16 +1,16 @@
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use ed25519_dalek::VerifyingKey;
 use fips204::ml_dsa_87;
-use offutt_core::StorageBackend;
 use offutt_core::catalog::{
-    Catalog, PayloadArtifact, SignedCatalogEnvelope, validate_catalog_progression, verify_and_decode_with_options,
+    validate_catalog_progression, verify_and_decode_with_options, Catalog, PayloadArtifact, SignedCatalogEnvelope,
 };
+use offutt_core::StorageBackend;
 use tokio::sync::RwLock;
 
 #[derive(Debug, Clone)]
@@ -148,7 +148,7 @@ pub fn find_payload_in_catalog<'a>(catalog: &'a Catalog, filename: &str) -> Opti
 mod tests {
     use super::*;
     use chrono::Duration;
-    use offutt_core::catalog::{DEFAULT_APP_ID, DEFAULT_BOARD, sign_catalog};
+    use offutt_core::catalog::{sign_catalog, DEFAULT_APP_ID, DEFAULT_BOARD};
     use offutt_core::crypto::{generate_ed25519_keypair, generate_mldsa87_keypair};
     use std::path::PathBuf;
 
