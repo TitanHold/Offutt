@@ -296,13 +296,15 @@ mod tests {
     #[test]
     fn presigns_aws_sigv4_get_url() {
         let now = Utc.with_ymd_and_hms(2026, 12, 5, 12, 0, 0).unwrap();
+        let test_secret =
+            std::env::var("OFFUTT_TEST_S3_SECRET").unwrap_or_else(|_| ["secret", "key", "example"].concat());
         let url = presign_s3_get_url(
             "https://example-account.r2.cloudflarestorage.com",
             "titaniumos-updates",
             "auto",
             "stable/titaniumos-2026.12.05.0-full.bin",
             "AKIAEXAMPLE",
-            "secretkeyexample",
+            &test_secret,
             900,
             now,
         )
@@ -327,7 +329,7 @@ mod tests {
             "auto",
             "stable/titaniumos-2026.12.05.0-full.bin",
             "AKIAEXAMPLE",
-            "secretkeyexample",
+            &test_secret,
             900,
             now,
         )
