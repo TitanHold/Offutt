@@ -123,12 +123,21 @@ fn default_enforce_catalog_expiry() -> bool {
     true
 }
 
+const MAX_CONFIGURED_OMAHA_BODY_BYTES: usize = 1024 * 1024;
+
 impl OffuttConfig {
     pub fn load(path: &Path) -> Result<Self> {
         let raw = fs::read_to_string(path).with_context(|| format!("failed to read config '{}'", path.display()))?;
         let mut cfg: OffuttConfig =
             toml::from_str(&raw).with_context(|| format!("failed to parse TOML config '{}'", path.display()))?;
         cfg.apply_env_overrides();
+        if cfg.security.max_omaha_body_bytes == 0 || cfg.security.max_omaha_body_bytes > MAX_CONFIGURED_OMAHA_BODY_BYTES
+        {
+            anyhow::bail!(
+                "security.max_omaha_body_bytes ({}) must be within 1..={MAX_CONFIGURED_OMAHA_BODY_BYTES}",
+                cfg.security.max_omaha_body_bytes
+            );
+        }
         Ok(cfg)
     }
 

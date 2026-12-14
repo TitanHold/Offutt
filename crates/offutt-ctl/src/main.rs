@@ -1,9 +1,10 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{bail, Context, Result};
 use chrono::{Duration, Utc};
@@ -326,6 +327,12 @@ fn main() -> Result<()> {
 
 fn cmd_keygen(out_dir: &Path, rsa_bits: usize) -> Result<()> {
     fs::create_dir_all(out_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(out_dir, fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("failed to set mode 0700 on key directory '{}'", out_dir.display()))?;
+    }
     let (ed_sk, _) = generate_ed25519_keypair();
     save_ed25519_keys(
         &ed_sk,
@@ -358,6 +365,15 @@ fn cmd_keygen(out_dir: &Path, rsa_bits: usize) -> Result<()> {
     Ok(())
 }
 
+fn checked_expiry(now: chrono::DateTime<Utc>, ttl_hours: i64) -> Result<chrono::DateTime<Utc>> {
+    if ttl_hours <= 0 {
+        bail!("--ttl-hours must be positive");
+    }
+    let ttl = Duration::try_hours(ttl_hours).context("--ttl-hours overflows duration range")?;
+    now.checked_add_signed(ttl)
+        .context("--ttl-hours overflows UTC timestamp range")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cmd_init_catalog(
     app_id: &str,
@@ -369,23 +385,15 @@ fn cmd_init_catalog(
     out: &Path,
     ttl_hours: i64,
 ) -> Result<()> {
-    if ttl_hours <= 0 {
-        bail!("--ttl-hours must be positive");
-    }
+    let now = Utc::now();
+    let expires_at = checked_expiry(now, ttl_hours)?;
     let ed_sk = load_ed25519_signing_key(ed25519_key)?;
     let pqc_sk = load_mldsa87_private_key(mldsa87_key)?;
     let pqc_pk = load_mldsa87_public_key(mldsa87_pubkey)?;
     let rsa_pk = load_rsa_public_key(rsa_pubkey)?;
     let rsa_pem = rsa_pk.to_public_key_pem(LineEnding::LF)?;
 
-    let now = Utc::now();
-    let catalog = Catalog::empty(
-        app_id.to_string(),
-        board.to_string(),
-        rsa_pem,
-        now,
-        now + Duration::hours(ttl_hours),
-    );
+    let catalog = Catalog::empty(app_id.to_string(), board.to_string(), rsa_pem, now, expires_at);
     let envelope = sign_catalog(&catalog, &ed_sk, &pqc_sk, &pqc_pk)?;
     write_json_atomic(out, &envelope)?;
     println!(
@@ -524,6 +532,12 @@ fn cmd_publish(args: PublishArgs) -> Result<()> {
         channel_entry.min_allowed_version = Some(min_ver_str.clone());
     }
 
+    if let Some(ref notes_url) = args.release_notes_url {
+        let trimmed = notes_url.trim();
+        if !trimmed.starts_with("https://") || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            bail!("--release-notes-url must be a valid https:// URL without whitespace or control characters");
+        }
+    }
     if let Some(ref src_ver) = args.delta_from {
         let parsed_src = ReleaseVersion::parse(src_ver)?;
         if parsed_src >= parsed_ver {
@@ -574,9 +588,10 @@ fn cmd_publish(args: PublishArgs) -> Result<()> {
         copy_atomic(&args.file, &dest)?;
     }
 
+    let expires_at = checked_expiry(now, args.ttl_hours)?;
     catalog.epoch = catalog.epoch.checked_add(1).context("catalog epoch overflow")?;
     catalog.generated_at = now;
-    catalog.expires_at = now + Duration::hours(args.ttl_hours);
+    catalog.expires_at = expires_at;
 
     let updated_envelope = sign_catalog(&catalog, &ed_key, &pqc_sk, &pqc_pk)?;
     write_json_atomic(&args.catalog, &updated_envelope)?;
@@ -743,6 +758,28 @@ fn extract_filename(path: &Path) -> Result<String> {
     Ok(name.to_string())
 }
 
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn create_exclusive_temp_file(parent: &Path, file_name: &str) -> Result<(PathBuf, File)> {
+    for _ in 0..64 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64;
+        let nonce = nanos
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(seq.wrapping_mul(1442695040888963407));
+        let candidate = parent.join(format!(".{file_name}.tmp.{}.{nonce:016x}", std::process::id()));
+        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(file) => return Ok((candidate, file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    bail!(
+        "failed to create unique temporary file in '{}' after 64 attempts",
+        parent.display()
+    )
+}
+
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -757,15 +794,23 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
         .file_name()
         .and_then(|n| n.to_str())
         .context("invalid output path")?;
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
     let json = serde_json::to_string_pretty(value)?;
-    {
-        let mut f = File::create(&tmp_path)?;
+    let (tmp_path, mut f) = create_exclusive_temp_file(parent, file_name)?;
+    let write_res = (|| -> Result<()> {
         f.write_all(json.as_bytes())?;
         f.write_all(b"\n")?;
         f.sync_all()?;
+        Ok(())
+    })();
+    drop(f);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
-    fs::rename(&tmp_path, path)?;
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -781,20 +826,29 @@ fn copy_atomic(src: &Path, dst: &Path) -> Result<()> {
         .file_name()
         .and_then(|n| n.to_str())
         .context("invalid destination path")?;
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
     let mut reader = File::open(src)?;
-    let mut writer = File::create(&tmp_path)?;
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
+    let (tmp_path, mut writer) = create_exclusive_temp_file(parent, file_name)?;
+    let copy_res = (|| -> Result<()> {
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            writer.write_all(&buf[..n])?;
         }
-        writer.write_all(&buf[..n])?;
-    }
-    writer.sync_all()?;
+        writer.sync_all()?;
+        Ok(())
+    })();
     drop(writer);
-    fs::rename(&tmp_path, dst)?;
+    if let Err(err) = copy_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, dst) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -805,9 +859,8 @@ fn cmd_refresh_catalog(
     mldsa87_pubkey: &Path,
     ttl_hours: i64,
 ) -> Result<()> {
-    if ttl_hours <= 0 {
-        bail!("--ttl-hours must be positive");
-    }
+    let now = Utc::now();
+    let expires_at = checked_expiry(now, ttl_hours)?;
     let ed_key = load_ed25519_signing_key(ed25519_key)?;
     let ed_vk = ed_key.verifying_key();
     let pqc_sk = load_mldsa87_private_key(mldsa87_key)?;
@@ -816,13 +869,12 @@ fn cmd_refresh_catalog(
     let raw_env = fs::read_to_string(catalog_path)
         .with_context(|| format!("failed to read catalog '{}'", catalog_path.display()))?;
     let envelope: SignedCatalogEnvelope = serde_json::from_str(&raw_env)?;
-    let now = Utc::now();
     let mut catalog = verify_and_decode_with_options(&envelope, &ed_vk, &pqc_pk, now, true)
         .context("existing catalog failed hybrid Ed25519 + ML-DSA-87 verification")?;
 
     catalog.epoch = catalog.epoch.checked_add(1).context("catalog epoch overflow")?;
     catalog.generated_at = now;
-    catalog.expires_at = now + Duration::hours(ttl_hours);
+    catalog.expires_at = expires_at;
 
     let updated = sign_catalog(&catalog, &ed_key, &pqc_sk, &pqc_pk)?;
     write_json_atomic(catalog_path, &updated)?;
