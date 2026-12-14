@@ -196,15 +196,25 @@ pub fn presign_s3_get_url(
     now: DateTime<Utc>,
 ) -> Result<String> {
     let clean_endpoint = endpoint.trim_end_matches('/');
-    let (raw_scheme, host_and_port) = clean_endpoint
+    let (raw_scheme, host_and_path) = clean_endpoint
         .split_once("://")
         .ok_or_else(|| OffuttError::Storage(format!("invalid S3/R2 endpoint URL '{endpoint}'")))?;
     let scheme = raw_scheme.to_ascii_lowercase();
-    let host = host_and_port
-        .split('/')
-        .next()
-        .unwrap_or(host_and_port)
-        .to_ascii_lowercase();
+    if scheme != "https" && scheme != "http" {
+        return Err(OffuttError::Storage(format!(
+            "unsupported S3/R2 endpoint scheme '{scheme}' (expected http or https)"
+        )));
+    }
+    let (raw_host, raw_prefix_path) = match host_and_path.split_once('/') {
+        Some((h, p)) => (h, p.trim_matches('/')),
+        None => (host_and_path, ""),
+    };
+    if raw_host.contains('@') {
+        return Err(OffuttError::Storage(
+            "S3/R2 endpoint URL must not embed credentials (userinfo '@')".into(),
+        ));
+    }
+    let host = raw_host.to_ascii_lowercase();
     if host.is_empty() {
         return Err(OffuttError::Storage("empty host in S3/R2 endpoint".into()));
     }
@@ -220,7 +230,17 @@ pub fn presign_s3_get_url(
     let credential = format!("{access_key_id}/{credential_scope}");
 
     let encoded_key = object_key.split('/').map(uri_encode).collect::<Vec<_>>().join("/");
-    let canonical_uri = format!("/{}/{encoded_key}", uri_encode(bucket));
+    let canonical_uri = if raw_prefix_path.is_empty() {
+        format!("/{}/{encoded_key}", uri_encode(bucket))
+    } else {
+        let encoded_prefix = raw_prefix_path
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(uri_encode)
+            .collect::<Vec<_>>()
+            .join("/");
+        format!("/{encoded_prefix}/{}/{encoded_key}", uri_encode(bucket))
+    };
 
     let query_params = [
         ("X-Amz-Algorithm", "AWS4-HMAC-SHA256".to_string()),
@@ -335,6 +355,43 @@ mod tests {
         )
         .unwrap();
         assert_eq!(mixed, url);
+
+        // Endpoint path prefix is preserved & signed; userinfo and non-http(s) schemes are rejected
+        let prefixed = presign_s3_get_url(
+            "https://minio.example.com:9000/s3-prefix/",
+            "titaniumos-updates",
+            "auto",
+            "stable/a.bin",
+            "AKIAEXAMPLE",
+            &test_secret,
+            900,
+            now,
+        )
+        .unwrap();
+        assert!(prefixed.starts_with("https://minio.example.com:9000/s3-prefix/titaniumos-updates/stable/a.bin?"));
+
+        assert!(presign_s3_get_url(
+            "https://user:pass@minio.example.com",
+            "updates",
+            "auto",
+            "a.bin",
+            "AKIAEXAMPLE",
+            &test_secret,
+            900,
+            now,
+        )
+        .is_err());
+        assert!(presign_s3_get_url(
+            "file:///etc/passwd",
+            "updates",
+            "auto",
+            "a.bin",
+            "AKIAEXAMPLE",
+            &test_secret,
+            900,
+            now,
+        )
+        .is_err());
     }
 
     #[test]
