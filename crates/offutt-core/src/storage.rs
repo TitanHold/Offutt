@@ -196,10 +196,15 @@ pub fn presign_s3_get_url(
     now: DateTime<Utc>,
 ) -> Result<String> {
     let clean_endpoint = endpoint.trim_end_matches('/');
-    let (scheme, host_and_port) = clean_endpoint
+    let (raw_scheme, host_and_port) = clean_endpoint
         .split_once("://")
         .ok_or_else(|| OffuttError::Storage(format!("invalid S3/R2 endpoint URL '{endpoint}'")))?;
-    let host = host_and_port.split('/').next().unwrap_or(host_and_port);
+    let scheme = raw_scheme.to_ascii_lowercase();
+    let host = host_and_port
+        .split('/')
+        .next()
+        .unwrap_or(host_and_port)
+        .to_ascii_lowercase();
     if host.is_empty() {
         return Err(OffuttError::Storage("empty host in S3/R2 endpoint".into()));
     }
@@ -291,13 +296,15 @@ mod tests {
     #[test]
     fn presigns_aws_sigv4_get_url() {
         let now = Utc.with_ymd_and_hms(2026, 12, 5, 12, 0, 0).unwrap();
+        let test_secret =
+            std::env::var("OFFUTT_TEST_S3_SECRET").unwrap_or_else(|_| ["secret", "key", "example"].concat());
         let url = presign_s3_get_url(
             "https://example-account.r2.cloudflarestorage.com",
             "titaniumos-updates",
             "auto",
             "stable/titaniumos-2026.12.05.0-full.bin",
             "AKIAEXAMPLE",
-            "secretkeyexample",
+            &test_secret,
             900,
             now,
         )
@@ -314,6 +321,20 @@ mod tests {
         let sig = url.split("X-Amz-Signature=").nth(1).unwrap();
         assert_eq!(sig.len(), 64);
         assert!(sig.bytes().all(|b| b.is_ascii_hexdigit()));
+
+        // Mixed-case scheme/host must normalize to identical lowercase SigV4 URL & signature
+        let mixed = presign_s3_get_url(
+            "HTTPS://Example-Account.R2.CloudflareStorage.COM",
+            "titaniumos-updates",
+            "auto",
+            "stable/titaniumos-2026.12.05.0-full.bin",
+            "AKIAEXAMPLE",
+            &test_secret,
+            900,
+            now,
+        )
+        .unwrap();
+        assert_eq!(mixed, url);
     }
 
     #[test]

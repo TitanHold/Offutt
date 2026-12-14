@@ -11,6 +11,7 @@ use crate::crypto::{
     verify_mldsa87_b64, CATALOG_MLDSA_CONTEXT, FRESHNESS_MLDSA_CONTEXT,
 };
 use crate::error::{OffuttError, Result};
+use crate::storage::validate_payload_filename;
 use crate::version::ReleaseVersion;
 
 /// Schema 3: payload signatures are v2 (bound to app ID, board, channel and
@@ -165,7 +166,7 @@ impl Catalog {
                 }
             }
             for (ver_key, entry) in &channel.releases {
-                ReleaseVersion::parse(ver_key)?;
+                let target_ver = ReleaseVersion::parse(ver_key)?;
                 if ver_key != &entry.version {
                     return Err(OffuttError::InvalidCatalog(format!(
                         "release key '{ver_key}' mismatches entry.version '{}'",
@@ -178,10 +179,53 @@ impl Catalog {
                         entry.rollout_percentage
                     )));
                 }
+                validate_payload_artifact(&entry.full_payload, false, None)?;
+                for (src_ver_key, delta) in &entry.delta_payloads {
+                    let src_ver = ReleaseVersion::parse(src_ver_key)?;
+                    if src_ver >= target_ver {
+                        return Err(OffuttError::InvalidCatalog(format!(
+                            "delta source version '{src_ver_key}' must be strictly less than target version '{ver_key}'"
+                        )));
+                    }
+                    validate_payload_artifact(delta, true, Some(src_ver_key.as_str()))?;
+                }
             }
         }
         Ok(())
     }
+}
+
+fn validate_payload_artifact(
+    artifact: &PayloadArtifact,
+    expected_is_delta: bool,
+    expected_source: Option<&str>,
+) -> Result<()> {
+    validate_payload_filename(&artifact.filename)?;
+    if artifact.size == 0 {
+        return Err(OffuttError::InvalidCatalog(format!(
+            "payload '{}' must have non-zero size",
+            artifact.filename
+        )));
+    }
+    if artifact.is_delta != expected_is_delta {
+        return Err(OffuttError::InvalidCatalog(format!(
+            "payload '{}' has is_delta={} (expected {expected_is_delta})",
+            artifact.filename, artifact.is_delta
+        )));
+    }
+    if artifact.source_version.as_deref() != expected_source {
+        return Err(OffuttError::InvalidCatalog(format!(
+            "payload '{}' source_version {:?} mismatches expected {:?}",
+            artifact.filename, artifact.source_version, expected_source
+        )));
+    }
+    if artifact.sha256_hex.len() != 64 || !artifact.sha256_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(OffuttError::InvalidCatalog(format!(
+            "payload '{}' has invalid sha256_hex (expected 64 hex chars)",
+            artifact.filename
+        )));
+    }
+    Ok(())
 }
 
 pub fn sign_catalog(
@@ -371,5 +415,83 @@ mod tests {
             validate_epoch_monotonic(5, 4),
             Err(OffuttError::EpochRegression { .. })
         ));
+    }
+
+    #[test]
+    fn catalog_validate_enforces_payload_filenames_and_strict_delta_ordering() {
+        let now = Utc::now();
+        let make_artifact = |filename: &str, is_delta: bool, src: Option<&str>| PayloadArtifact {
+            filename: filename.into(),
+            size: 1024,
+            sha256_b64: "AAAA".into(),
+            sha256_hex: "a".repeat(64),
+            sha512_b64: "BBBB".into(),
+            sha512_hex: "b".repeat(128),
+            metadata_size: 16,
+            metadata_signature_rsa: "sig".into(),
+            payload_signature_ed25519: "ed".into(),
+            payload_signature_ml_dsa_87: "pqc".into(),
+            is_delta,
+            source_version: src.map(str::to_string),
+        };
+        let mut cat = Catalog::empty(
+            DEFAULT_APP_ID.to_string(),
+            DEFAULT_BOARD.to_string(),
+            "PEM".to_string(),
+            now,
+            now + Duration::hours(24),
+        );
+        let mut deltas = BTreeMap::new();
+        deltas.insert(
+            "2026.12.05.0".into(),
+            make_artifact("delta-same.bin", true, Some("2026.12.05.0")),
+        );
+        let release = ReleaseEntry {
+            version: "2026.12.05.0".into(),
+            published_at: now,
+            rollout_percentage: 100,
+            max_days_to_scatter: 1,
+            deadline: None,
+            full_payload: make_artifact("full.bin", false, None),
+            delta_payloads: deltas,
+            release_notes_url: None,
+        };
+        cat.channels
+            .get_mut("stable")
+            .unwrap()
+            .releases
+            .insert("2026.12.05.0".into(), release);
+        assert!(
+            cat.validate().is_err(),
+            "delta with source >= target version must be rejected"
+        );
+
+        // Fix delta source to strictly older version -> valid
+        {
+            let rel = cat
+                .channels
+                .get_mut("stable")
+                .unwrap()
+                .releases
+                .get_mut("2026.12.05.0")
+                .unwrap();
+            rel.delta_payloads.clear();
+            rel.delta_payloads.insert(
+                "2026.12.04.0".into(),
+                make_artifact("delta-valid.bin", true, Some("2026.12.04.0")),
+            );
+        }
+        assert!(cat.validate().is_ok());
+
+        // Path traversal filename in full_payload must be rejected
+        cat.channels
+            .get_mut("stable")
+            .unwrap()
+            .releases
+            .get_mut("2026.12.05.0")
+            .unwrap()
+            .full_payload
+            .filename = "../escape.bin".into();
+        assert!(cat.validate().is_err());
     }
 }

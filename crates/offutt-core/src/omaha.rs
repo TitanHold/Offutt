@@ -400,7 +400,12 @@ fn rollout_bucket(version: &str, cohort: &str) -> u8 {
     hasher.update(b":");
     hasher.update(cohort.as_bytes());
     let digest = hasher.finalize();
-    digest[0] % 100
+    // Map a 64-bit uniform hash prefix onto 0..100 via multiply-high (bias < 2^-64,
+    // avoiding the 50% skew of `digest[0] % 100`).
+    let word = u64::from_be_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ]);
+    ((u128::from(word) * 100) >> 64) as u8
 }
 
 /// Offline-signed freshness statement attached to every `<updatecheck>`.
