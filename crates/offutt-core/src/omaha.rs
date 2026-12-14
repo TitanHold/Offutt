@@ -5,7 +5,7 @@ use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, Event};
 use quick_xml::{Reader, Writer};
 use sha2::{Digest, Sha256};
 
-use crate::catalog::{normalize_channel_name, Catalog, PayloadArtifact};
+use crate::catalog::{Catalog, PayloadArtifact, normalize_channel_name};
 use crate::error::{OffuttError, Result};
 use crate::storage::StorageBackend;
 use crate::version::ReleaseVersion;
@@ -53,7 +53,11 @@ pub enum OmahaAppOutcome {
 }
 
 pub fn parse_omaha_request(xml: &str) -> Result<OmahaRequest> {
-    if xml.len() > MAX_OMAHA_REQUEST_BYTES {
+    parse_omaha_request_with_limit(xml, MAX_OMAHA_REQUEST_BYTES)
+}
+
+pub fn parse_omaha_request_with_limit(xml: &str, max_bytes: usize) -> Result<OmahaRequest> {
+    if xml.len() > max_bytes {
         return Err(OffuttError::PayloadTooLarge);
     }
     let trimmed = xml.trim();
@@ -564,7 +568,7 @@ pub fn render_omaha_response(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::catalog::{ChannelState, ReleaseEntry, DEFAULT_APP_ID, DEFAULT_BOARD};
+    use crate::catalog::{ChannelState, DEFAULT_APP_ID, DEFAULT_BOARD, ReleaseEntry};
     use chrono::Duration;
     use std::collections::BTreeMap;
     use std::path::PathBuf;
@@ -667,6 +671,19 @@ mod tests {
         }
         many.push_str("</request>");
         assert!(parse_omaha_request(&many).is_err());
+
+        // Custom limit honors configured upper bound (both smaller and larger than default 64 KiB)
+        assert!(matches!(
+            parse_omaha_request_with_limit(xml, 16),
+            Err(OffuttError::PayloadTooLarge)
+        ));
+        let padded = format!("{}{xml}", " ".repeat(MAX_OMAHA_REQUEST_BYTES + 128));
+        assert!(matches!(
+            parse_omaha_request(&padded),
+            Err(OffuttError::PayloadTooLarge)
+        ));
+        let parsed_large = parse_omaha_request_with_limit(&padded, padded.len()).unwrap();
+        assert_eq!(parsed_large.protocol, "3.0");
     }
 
     #[test]

@@ -1,16 +1,16 @@
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use ed25519_dalek::VerifyingKey;
 use fips204::ml_dsa_87;
-use offutt_core::catalog::{
-    validate_epoch_monotonic, verify_and_decode_with_options, Catalog, PayloadArtifact, SignedCatalogEnvelope,
-};
 use offutt_core::StorageBackend;
+use offutt_core::catalog::{
+    Catalog, PayloadArtifact, SignedCatalogEnvelope, validate_catalog_progression, verify_and_decode_with_options,
+};
 use tokio::sync::RwLock;
 
 #[derive(Debug, Clone)]
@@ -86,7 +86,12 @@ impl AppState {
         ) {
             Ok(candidate) => {
                 let mut guard = self.catalog.write().await;
-                if let Err(err) = validate_epoch_monotonic(guard.catalog.epoch, candidate.catalog.epoch) {
+                if let Err(err) = validate_catalog_progression(
+                    &guard.envelope,
+                    guard.catalog.epoch,
+                    &candidate.envelope,
+                    candidate.catalog.epoch,
+                ) {
                     self.metrics.catalog_reload_errors_total.fetch_add(1, Ordering::Relaxed);
                     return Err(err.into());
                 }
@@ -143,7 +148,7 @@ pub fn find_payload_in_catalog<'a>(catalog: &'a Catalog, filename: &str) -> Opti
 mod tests {
     use super::*;
     use chrono::Duration;
-    use offutt_core::catalog::{sign_catalog, DEFAULT_APP_ID, DEFAULT_BOARD};
+    use offutt_core::catalog::{DEFAULT_APP_ID, DEFAULT_BOARD, sign_catalog};
     use offutt_core::crypto::{generate_ed25519_keypair, generate_mldsa87_keypair};
     use std::path::PathBuf;
 
@@ -206,5 +211,34 @@ mod tests {
         assert_eq!(state.metrics.catalog_reload_errors_total.load(Ordering::Relaxed), 1);
         assert_eq!(state.metrics.catalog_reloads_total.load(Ordering::Relaxed), 0);
         assert_eq!(state.catalog.read().await.catalog.epoch, 5);
+
+        // Same-epoch reload with modified catalog content must also be rejected
+        let mut substituted_catalog = Catalog::empty(
+            DEFAULT_APP_ID.into(),
+            DEFAULT_BOARD.into(),
+            "PUBLIC_KEY_PLACEHOLDER".into(),
+            now,
+            now + Duration::hours(48),
+        );
+        substituted_catalog.epoch = 5;
+        let substituted_env = sign_catalog(&substituted_catalog, &ed_sk, &pqc_sk, &pqc_pk).unwrap();
+        fs::write(&candidate_path, serde_json::to_string_pretty(&substituted_env).unwrap()).unwrap();
+        let sub_err = state.reload_catalog(&candidate_path).await.unwrap_err();
+        assert!(
+            sub_err.to_string().contains("same-epoch substitution"),
+            "unexpected error: {sub_err}"
+        );
+        assert_eq!(state.metrics.catalog_reload_errors_total.load(Ordering::Relaxed), 2);
+        assert_eq!(state.metrics.catalog_reloads_total.load(Ordering::Relaxed), 0);
+
+        // Byte-identical reload at same epoch succeeds as an idempotent SIGHUP reload
+        let active_env_snapshot = state.catalog.read().await.envelope.clone();
+        fs::write(
+            &candidate_path,
+            serde_json::to_string_pretty(&active_env_snapshot).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(state.reload_catalog(&candidate_path).await.unwrap(), 5);
+        assert_eq!(state.metrics.catalog_reloads_total.load(Ordering::Relaxed), 1);
     }
 }
