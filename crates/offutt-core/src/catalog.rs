@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
 use chrono::{DateTime, Utc};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use fips204::ml_dsa_87;
@@ -225,6 +227,90 @@ fn validate_payload_artifact(
             artifact.filename
         )));
     }
+    let sha256_from_hex = hex::decode(&artifact.sha256_hex).map_err(|e| {
+        OffuttError::InvalidCatalog(format!(
+            "payload '{}' has undecodable sha256_hex: {e}",
+            artifact.filename
+        ))
+    })?;
+    let sha256_from_b64 = BASE64.decode(artifact.sha256_b64.trim()).map_err(|e| {
+        OffuttError::InvalidCatalog(format!("payload '{}' has invalid sha256_b64: {e}", artifact.filename))
+    })?;
+    if sha256_from_b64.len() != 32 || sha256_from_b64 != sha256_from_hex {
+        return Err(OffuttError::InvalidCatalog(format!(
+            "payload '{}' sha256_b64 does not match sha256_hex",
+            artifact.filename
+        )));
+    }
+    if artifact.sha512_hex.len() != 128 || !artifact.sha512_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(OffuttError::InvalidCatalog(format!(
+            "payload '{}' has invalid sha512_hex (expected 128 hex chars)",
+            artifact.filename
+        )));
+    }
+    let sha512_from_hex = hex::decode(&artifact.sha512_hex).map_err(|e| {
+        OffuttError::InvalidCatalog(format!(
+            "payload '{}' has undecodable sha512_hex: {e}",
+            artifact.filename
+        ))
+    })?;
+    let sha512_from_b64 = BASE64.decode(artifact.sha512_b64.trim()).map_err(|e| {
+        OffuttError::InvalidCatalog(format!("payload '{}' has invalid sha512_b64: {e}", artifact.filename))
+    })?;
+    if sha512_from_b64.len() != 64 || sha512_from_b64 != sha512_from_hex {
+        return Err(OffuttError::InvalidCatalog(format!(
+            "payload '{}' sha512_b64 does not match sha512_hex",
+            artifact.filename
+        )));
+    }
+    if artifact.metadata_size == 0 || artifact.metadata_size > artifact.size {
+        return Err(OffuttError::InvalidCatalog(format!(
+            "payload '{}' metadata_size {} must be within 1..={}",
+            artifact.filename, artifact.metadata_size, artifact.size
+        )));
+    }
+    let rsa_sig = BASE64.decode(artifact.metadata_signature_rsa.trim()).map_err(|e| {
+        OffuttError::InvalidCatalog(format!(
+            "payload '{}' has invalid metadata_signature_rsa Base64: {e}",
+            artifact.filename
+        ))
+    })?;
+    if rsa_sig.len() < 512 {
+        return Err(OffuttError::InvalidCatalog(format!(
+            "payload '{}' metadata_signature_rsa decoded length {} is below 512 bytes (RSA-4096 minimum)",
+            artifact.filename,
+            rsa_sig.len()
+        )));
+    }
+    let ed_sig = BASE64.decode(artifact.payload_signature_ed25519.trim()).map_err(|e| {
+        OffuttError::InvalidCatalog(format!(
+            "payload '{}' has invalid payload_signature_ed25519 Base64: {e}",
+            artifact.filename
+        ))
+    })?;
+    if ed_sig.len() != 64 {
+        return Err(OffuttError::InvalidCatalog(format!(
+            "payload '{}' payload_signature_ed25519 decoded length {} != 64 bytes",
+            artifact.filename,
+            ed_sig.len()
+        )));
+    }
+    let pqc_sig = BASE64
+        .decode(artifact.payload_signature_ml_dsa_87.trim())
+        .map_err(|e| {
+            OffuttError::InvalidCatalog(format!(
+                "payload '{}' has invalid payload_signature_ml_dsa_87 Base64: {e}",
+                artifact.filename
+            ))
+        })?;
+    if pqc_sig.len() != ml_dsa_87::SIG_LEN {
+        return Err(OffuttError::InvalidCatalog(format!(
+            "payload '{}' payload_signature_ml_dsa_87 decoded length {} != {} bytes",
+            artifact.filename,
+            pqc_sig.len(),
+            ml_dsa_87::SIG_LEN
+        )));
+    }
     Ok(())
 }
 
@@ -338,6 +424,24 @@ pub fn validate_epoch_monotonic(current_epoch: u64, candidate_epoch: u64) -> Res
     Ok(())
 }
 
+/// Enforces monotonic epoch progression while also rejecting same-epoch catalog
+/// substitution: an unchanged epoch is only accepted when the signed catalog
+/// JSON payload is byte-for-byte identical to the active envelope.
+pub fn validate_catalog_progression(
+    current: &SignedCatalogEnvelope,
+    current_epoch: u64,
+    candidate: &SignedCatalogEnvelope,
+    candidate_epoch: u64,
+) -> Result<()> {
+    validate_epoch_monotonic(current_epoch, candidate_epoch)?;
+    if candidate_epoch == current_epoch && candidate.catalog_json != current.catalog_json {
+        return Err(OffuttError::InvalidCatalog(format!(
+            "catalog content changed without advancing epoch {current_epoch} (same-epoch substitution rejected)"
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -420,17 +524,19 @@ mod tests {
     #[test]
     fn catalog_validate_enforces_payload_filenames_and_strict_delta_ordering() {
         let now = Utc::now();
+        let sha256_bytes = [0xAAu8; 32];
+        let sha512_bytes = [0xBBu8; 64];
         let make_artifact = |filename: &str, is_delta: bool, src: Option<&str>| PayloadArtifact {
             filename: filename.into(),
             size: 1024,
-            sha256_b64: "AAAA".into(),
-            sha256_hex: "a".repeat(64),
-            sha512_b64: "BBBB".into(),
-            sha512_hex: "b".repeat(128),
+            sha256_b64: BASE64.encode(sha256_bytes),
+            sha256_hex: hex::encode(sha256_bytes),
+            sha512_b64: BASE64.encode(sha512_bytes),
+            sha512_hex: hex::encode(sha512_bytes),
             metadata_size: 16,
-            metadata_signature_rsa: "sig".into(),
-            payload_signature_ed25519: "ed".into(),
-            payload_signature_ml_dsa_87: "pqc".into(),
+            metadata_signature_rsa: BASE64.encode([0x11u8; 512]),
+            payload_signature_ed25519: BASE64.encode([0x22u8; 64]),
+            payload_signature_ml_dsa_87: BASE64.encode([0x33u8; ml_dsa_87::SIG_LEN]),
             is_delta,
             source_version: src.map(str::to_string),
         };
@@ -483,6 +589,87 @@ mod tests {
         }
         assert!(cat.validate().is_ok());
 
+        // Mismatched sha256_b64 vs sha256_hex must be rejected
+        let mut bad = cat.clone();
+        bad.channels
+            .get_mut("stable")
+            .unwrap()
+            .releases
+            .get_mut("2026.12.05.0")
+            .unwrap()
+            .full_payload
+            .sha256_b64 = BASE64.encode([0xCCu8; 32]);
+        assert!(bad.validate().is_err());
+
+        // Mismatched sha512_b64 vs sha512_hex must be rejected
+        let mut bad = cat.clone();
+        bad.channels
+            .get_mut("stable")
+            .unwrap()
+            .releases
+            .get_mut("2026.12.05.0")
+            .unwrap()
+            .full_payload
+            .sha512_b64 = BASE64.encode([0xDDu8; 64]);
+        assert!(bad.validate().is_err());
+
+        // metadata_size == 0 or > size must be rejected
+        let mut bad = cat.clone();
+        bad.channels
+            .get_mut("stable")
+            .unwrap()
+            .releases
+            .get_mut("2026.12.05.0")
+            .unwrap()
+            .full_payload
+            .metadata_size = 0;
+        assert!(bad.validate().is_err());
+
+        let mut bad = cat.clone();
+        bad.channels
+            .get_mut("stable")
+            .unwrap()
+            .releases
+            .get_mut("2026.12.05.0")
+            .unwrap()
+            .full_payload
+            .metadata_size = 2048;
+        assert!(bad.validate().is_err());
+
+        // Short / malformed RSA, Ed25519, or ML-DSA-87 signatures must be rejected
+        let mut bad = cat.clone();
+        bad.channels
+            .get_mut("stable")
+            .unwrap()
+            .releases
+            .get_mut("2026.12.05.0")
+            .unwrap()
+            .full_payload
+            .metadata_signature_rsa = BASE64.encode([0x11u8; 256]);
+        assert!(bad.validate().is_err());
+
+        let mut bad = cat.clone();
+        bad.channels
+            .get_mut("stable")
+            .unwrap()
+            .releases
+            .get_mut("2026.12.05.0")
+            .unwrap()
+            .full_payload
+            .payload_signature_ed25519 = BASE64.encode([0x22u8; 32]);
+        assert!(bad.validate().is_err());
+
+        let mut bad = cat.clone();
+        bad.channels
+            .get_mut("stable")
+            .unwrap()
+            .releases
+            .get_mut("2026.12.05.0")
+            .unwrap()
+            .full_payload
+            .payload_signature_ml_dsa_87 = BASE64.encode([0x33u8; 100]);
+        assert!(bad.validate().is_err());
+
         // Path traversal filename in full_payload must be rejected
         cat.channels
             .get_mut("stable")
@@ -493,5 +680,36 @@ mod tests {
             .full_payload
             .filename = "../escape.bin".into();
         assert!(cat.validate().is_err());
+    }
+
+    #[test]
+    fn validate_catalog_progression_rejects_same_epoch_substitution() {
+        let (ed_sk, _ed_vk) = generate_ed25519_keypair();
+        let (pqc_pk, pqc_sk) = generate_mldsa87_keypair().unwrap();
+        let now = Utc::now();
+        let mut cat_a = Catalog::empty(
+            DEFAULT_APP_ID.to_string(),
+            DEFAULT_BOARD.to_string(),
+            "PUBLIC_KEY_PLACEHOLDER".to_string(),
+            now,
+            now + Duration::hours(24),
+        );
+        cat_a.epoch = 5;
+        let env_a = sign_catalog(&cat_a, &ed_sk, &pqc_sk, &pqc_pk).unwrap();
+
+        // Byte-identical reload at same epoch is permitted
+        assert!(validate_catalog_progression(&env_a, 5, &env_a, 5).is_ok());
+
+        // Different catalog content at the same epoch is rejected
+        let mut cat_b = cat_a.clone();
+        cat_b.expires_at = now + Duration::hours(48);
+        let env_b = sign_catalog(&cat_b, &ed_sk, &pqc_sk, &pqc_pk).unwrap();
+        assert!(validate_catalog_progression(&env_a, 5, &env_b, 5).is_err());
+
+        // Advancing epoch accepts the new catalog
+        let mut cat_c = cat_b;
+        cat_c.epoch = 6;
+        let env_c = sign_catalog(&cat_c, &ed_sk, &pqc_sk, &pqc_pk).unwrap();
+        assert!(validate_catalog_progression(&env_a, 5, &env_c, 6).is_ok());
     }
 }

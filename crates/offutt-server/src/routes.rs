@@ -15,7 +15,9 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use offutt_core::catalog::{normalize_channel_name, ReleaseEntry};
-use offutt_core::omaha::{parse_omaha_request, render_omaha_response, resolve_update, FreshnessAttrs, OmahaAppOutcome};
+use offutt_core::omaha::{
+    parse_omaha_request_with_limit, render_omaha_response, resolve_update, FreshnessAttrs, OmahaAppOutcome,
+};
 use offutt_core::{validate_payload_filename, OffuttError, StorageBackend};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -131,7 +133,7 @@ async fn handle_omaha_update(State(state): State<AppState>, body: Bytes) -> Resp
         return (StatusCode::BAD_REQUEST, "Omaha request must be valid UTF-8").into_response();
     };
 
-    let req = match parse_omaha_request(xml_str) {
+    let req = match parse_omaha_request_with_limit(xml_str, state.max_omaha_body_bytes) {
         Ok(req) => req,
         Err(OffuttError::PayloadTooLarge) => {
             return (StatusCode::PAYLOAD_TOO_LARGE, "Omaha request exceeds body size limit").into_response();

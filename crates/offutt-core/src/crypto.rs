@@ -311,8 +311,11 @@ pub fn crau_metadata_size(path: &Path) -> Result<Option<u64>> {
         }
         read += n;
     }
-    if read < 20 || &header[..4] != b"CrAU" {
+    if read < 4 || &header[..4] != b"CrAU" {
         return Ok(None);
+    }
+    if read < 20 {
+        return Err(OffuttError::Crypto("truncated CrAU payload header".into()));
     }
     let major = u64::from_be_bytes(header[4..12].try_into().expect("8 bytes"));
     let manifest_size = u64::from_be_bytes(header[12..20].try_into().expect("8 bytes"));
@@ -327,7 +330,7 @@ pub fn crau_metadata_size(path: &Path) -> Result<Option<u64>> {
         other => {
             return Err(OffuttError::Crypto(format!(
                 "unsupported CrAU payload major version {other}"
-            )))
+            )));
         }
     };
     let meta = header_size
@@ -752,6 +755,18 @@ mod tests {
         let not_crau = dir.join("plain.bin");
         fs::write(&not_crau, b"not a payload at all, just bytes").unwrap();
         assert_eq!(crau_metadata_size(&not_crau).unwrap(), None);
+
+        let short_non_crau = dir.join("short.bin");
+        fs::write(&short_non_crau, b"abc").unwrap();
+        assert_eq!(crau_metadata_size(&short_non_crau).unwrap(), None);
+
+        let trunc_magic = dir.join("trunc_magic.bin");
+        fs::write(&trunc_magic, b"CrAU").unwrap();
+        assert!(crau_metadata_size(&trunc_magic).is_err());
+
+        let trunc_v1 = dir.join("trunc_v1.bin");
+        fs::write(&trunc_v1, b"CrAU\x00\x00\x00\x00\x00\x00\x00\x01").unwrap();
+        assert!(crau_metadata_size(&trunc_v1).is_err());
 
         let too_big = dir.join("toobig.bin");
         let mut bytes = b"CrAU".to_vec();
