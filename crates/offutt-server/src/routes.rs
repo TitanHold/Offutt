@@ -144,14 +144,15 @@ async fn handle_omaha_update(State(state): State<AppState>, body: Bytes) -> Resp
     let now = Utc::now();
     let loaded = state.catalog.read().await;
     if state.enforce_catalog_expiry && now > loaded.catalog.expires_at {
-        return Response::builder()
-            .status(StatusCode::SERVICE_UNAVAILABLE)
-            .header(RETRY_AFTER, "300")
-            .header(CACHE_CONTROL, "no-store")
-            .body(Body::from(
-                "signed catalog expired; refusing to serve potentially frozen metadata",
-            ))
-            .unwrap();
+        return finish_response(
+            Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .header(RETRY_AFTER, "300")
+                .header(CACHE_CONTROL, "no-store")
+                .body(Body::from(
+                    "signed catalog expired; refusing to serve potentially frozen metadata",
+                )),
+        );
     }
 
     let mut outcomes = Vec::with_capacity(req.apps.len());
@@ -170,12 +171,13 @@ async fn handle_omaha_update(State(state): State<AppState>, body: Bytes) -> Resp
 
     let freshness = FreshnessAttrs::from_envelope(&loaded.envelope, &loaded.catalog);
     match render_omaha_response(&outcomes, Some(&freshness), now) {
-        Ok(xml) => Response::builder()
-            .status(StatusCode::OK)
-            .header(CONTENT_TYPE, "application/xml; charset=utf-8")
-            .header(CACHE_CONTROL, "no-store")
-            .body(Body::from(xml))
-            .unwrap(),
+        Ok(xml) => finish_response(
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/xml; charset=utf-8")
+                .header(CACHE_CONTROL, "no-store")
+                .body(Body::from(xml)),
+        ),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("failed to render Omaha response: {err}"),
@@ -222,15 +224,16 @@ async fn handle_channel_latest(State(state): State<AppState>, Path(channel_param
     let loaded = state.catalog.read().await;
     let expired = now > loaded.catalog.expires_at;
     if state.enforce_catalog_expiry && expired {
-        return Response::builder()
-            .status(StatusCode::SERVICE_UNAVAILABLE)
-            .header(RETRY_AFTER, "300")
-            .header(CACHE_CONTROL, "no-store")
-            .header(CONTENT_TYPE, "application/json")
-            .body(Body::from(
-                r#"{"error":"signed catalog expired; refusing to serve potentially frozen metadata"}"#,
-            ))
-            .unwrap();
+        return finish_response(
+            Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .header(RETRY_AFTER, "300")
+                .header(CACHE_CONTROL, "no-store")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"error":"signed catalog expired; refusing to serve potentially frozen metadata"}"#,
+                )),
+        );
     }
 
     let Some(channel) = loaded.catalog.channels.get(&channel_name) else {
@@ -285,15 +288,16 @@ async fn handle_raw_catalog(State(state): State<AppState>) -> Response {
     let now = Utc::now();
     let loaded = state.catalog.read().await;
     if state.enforce_catalog_expiry && now > loaded.catalog.expires_at {
-        return Response::builder()
-            .status(StatusCode::SERVICE_UNAVAILABLE)
-            .header(RETRY_AFTER, "300")
-            .header(CACHE_CONTROL, "no-store")
-            .header(CONTENT_TYPE, "application/json")
-            .body(Body::from(
-                r#"{"error":"signed catalog expired; refusing to serve potentially frozen metadata"}"#,
-            ))
-            .unwrap();
+        return finish_response(
+            Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .header(RETRY_AFTER, "300")
+                .header(CACHE_CONTROL, "no-store")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"error":"signed catalog expired; refusing to serve potentially frozen metadata"}"#,
+                )),
+        );
     }
     (
         StatusCode::OK,
@@ -387,36 +391,39 @@ async fn handle_payload_download(
                 let limited = file.take(slice_len);
                 let stream = ReaderStream::new(limited);
 
-                return Response::builder()
-                    .status(StatusCode::PARTIAL_CONTENT)
-                    .header(CONTENT_TYPE, "application/octet-stream")
-                    .header(ACCEPT_RANGES, "bytes")
-                    .header(CONTENT_LENGTH, slice_len.to_string())
-                    .header(CONTENT_RANGE, format!("bytes {start}-{end}/{total_len}"))
-                    .header(ETAG, etag)
-                    .header(CACHE_CONTROL, "public, max-age=31536000, immutable")
-                    .body(Body::from_stream(stream))
-                    .unwrap();
+                return finish_response(
+                    Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(CONTENT_TYPE, "application/octet-stream")
+                        .header(ACCEPT_RANGES, "bytes")
+                        .header(CONTENT_LENGTH, slice_len.to_string())
+                        .header(CONTENT_RANGE, format!("bytes {start}-{end}/{total_len}"))
+                        .header(ETAG, etag)
+                        .header(CACHE_CONTROL, "public, max-age=31536000, immutable")
+                        .body(Body::from_stream(stream)),
+                );
             }
 
             let stream = ReaderStream::new(file);
-            Response::builder()
-                .status(StatusCode::OK)
-                .header(CONTENT_TYPE, "application/octet-stream")
-                .header(ACCEPT_RANGES, "bytes")
-                .header(CONTENT_LENGTH, total_len.to_string())
-                .header(ETAG, etag)
-                .header(CACHE_CONTROL, "public, max-age=31536000, immutable")
-                .body(Body::from_stream(stream))
-                .unwrap()
+            finish_response(
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, "application/octet-stream")
+                    .header(ACCEPT_RANGES, "bytes")
+                    .header(CONTENT_LENGTH, total_len.to_string())
+                    .header(ETAG, etag)
+                    .header(CACHE_CONTROL, "public, max-age=31536000, immutable")
+                    .body(Body::from_stream(stream)),
+            )
         }
         StorageBackend::S3R2 { .. } => match state.storage.resolve_s3_redirect_url(&filename, Utc::now()) {
-            Ok(url) => Response::builder()
-                .status(StatusCode::FOUND)
-                .header(LOCATION, url)
-                .header(CACHE_CONTROL, "no-store")
-                .body(Body::empty())
-                .unwrap(),
+            Ok(url) => finish_response(
+                Response::builder()
+                    .status(StatusCode::FOUND)
+                    .header(LOCATION, url)
+                    .header(CACHE_CONTROL, "no-store")
+                    .body(Body::empty()),
+            ),
             Err(err) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(ErrorResponse {
@@ -428,12 +435,23 @@ async fn handle_payload_download(
     }
 }
 
+fn finish_response(res: std::result::Result<Response, axum::http::Error>) -> Response {
+    res.unwrap_or_else(|err| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to construct HTTP response: {err}"),
+        )
+            .into_response()
+    })
+}
+
 fn range_not_satisfiable(total_len: u64) -> Response {
-    Response::builder()
-        .status(StatusCode::RANGE_NOT_SATISFIABLE)
-        .header(CONTENT_RANGE, format!("bytes */{total_len}"))
-        .body(Body::empty())
-        .unwrap()
+    finish_response(
+        Response::builder()
+            .status(StatusCode::RANGE_NOT_SATISFIABLE)
+            .header(CONTENT_RANGE, format!("bytes */{total_len}"))
+            .body(Body::empty()),
+    )
 }
 
 fn parse_byte_range(header: &str, total_len: u64) -> Option<(u64, u64)> {
@@ -516,12 +534,13 @@ fn verify_metrics_bearer(headers: &HeaderMap, expected: &str) -> bool {
 async fn handle_metrics(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Some(ref expected_token) = state.metrics_bearer_token {
         if !verify_metrics_bearer(&headers, expected_token) {
-            return Response::builder()
-                .status(StatusCode::UNAUTHORIZED)
-                .header(WWW_AUTHENTICATE, "Bearer realm=\"offutt-metrics\"")
-                .header(CACHE_CONTROL, "no-store")
-                .body(Body::from("Bearer authentication required for /metrics"))
-                .unwrap();
+            return finish_response(
+                Response::builder()
+                    .status(StatusCode::UNAUTHORIZED)
+                    .header(WWW_AUTHENTICATE, "Bearer realm=\"offutt-metrics\"")
+                    .header(CACHE_CONTROL, "no-store")
+                    .body(Body::from("Bearer authentication required for /metrics")),
+            );
         }
     }
     let now = Utc::now();
@@ -564,10 +583,11 @@ async fn handle_metrics(State(state): State<AppState>, headers: HeaderMap) -> Re
         valid,
     );
 
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")
-        .header(CACHE_CONTROL, "no-store")
-        .body(Body::from(text))
-        .unwrap()
+    finish_response(
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")
+            .header(CACHE_CONTROL, "no-store")
+            .body(Body::from(text)),
+    )
 }

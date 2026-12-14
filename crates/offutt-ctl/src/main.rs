@@ -525,7 +525,14 @@ fn cmd_publish(args: PublishArgs) -> Result<()> {
     }
 
     if let Some(ref src_ver) = args.delta_from {
-        ReleaseVersion::parse(src_ver)?;
+        let parsed_src = ReleaseVersion::parse(src_ver)?;
+        if parsed_src >= parsed_ver {
+            bail!(
+                "delta source version '{}' must be strictly less than target version '{}'",
+                src_ver,
+                args.version
+            );
+        }
         let release = channel_entry.releases.get_mut(&args.version).with_context(|| {
             format!(
                 "cannot publish delta for '{channel_name}/{}' before publishing its full payload",
