@@ -516,12 +516,18 @@ pub fn render_omaha_response(
 
                 writer.write_event(Event::Start(BytesStart::new("packages")))?;
                 let size_str = dir.payload.size.to_string();
+                // ChromiumOS update_engine (OmahaRequestAction::CheckForRepeatedFpValues) compares
+                // `package.fp == params->last_fp()` and rejects an omitted/empty `fp` against an
+                // empty initial `last_fp` with `ErrorCode::kRepeatedFpFromOmahaError`. Emit `1.<sha256_hex>`
+                // using only the public payload digest to preserve privacy guarantees.
+                let fp = format!("1.{}", dir.payload.sha256_hex);
                 let mut pkg = BytesStart::new("package");
                 pkg.push_attribute(("name", dir.payload.filename.as_str()));
                 // ChromiumOS update_engine decodes `hash_sha256` with
                 // base::HexStringToBytes (omaha_response_handler_action.cc), so
                 // this attribute MUST be lowercase hex, not Base64.
                 pkg.push_attribute(("hash_sha256", dir.payload.sha256_hex.as_str()));
+                pkg.push_attribute(("fp", fp.as_str()));
                 pkg.push_attribute(("size", size_str.as_str()));
                 pkg.push_attribute(("required", "true"));
                 writer.write_event(Event::Empty(pkg))?;
@@ -715,6 +721,7 @@ mod tests {
                 // <package hash_sha256> is hex (update_engine HexStringToBytes);
                 // <action sha256> stays Base64.
                 assert!(xml.contains("hash_sha256=\"1111\""));
+                assert!(xml.contains("fp=\"1.1111\""));
                 assert!(!xml.contains("hash_sha256=\"BBBB\""));
                 assert!(xml.contains("sha256=\"BBBB\""));
                 assert!(xml.contains("OffuttSha512=\"BBBB512\""));

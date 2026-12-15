@@ -67,7 +67,7 @@ When an update is available, `<action>` includes both ChromiumOS `update_engine`
       </urls>
       <manifest version="2026.12.05.0">
         <packages>
-          <package name="titaniumos-2026.12.05.0-full.bin" hash_sha256="..." size="1073741824" required="true"/>
+          <package name="titaniumos-2026.12.05.0-full.bin" hash_sha256="..." fp="1...." size="1073741824" required="true"/>
         </packages>
         <actions>
           <action event="postinstall" ChromeOSVersion="2026.12.05.0" sha256="..." MetadataSize="65536" MetadataSignatureRsa="..." IsDeltaPayload="false" MaxDaysToScatter="7" DisablePayloadBackoff="false" OffuttSha512="..." OffuttSignatureEd25519="..." OffuttSignatureMlDsa87="..."/>
@@ -78,7 +78,7 @@ When an update is available, `<action>` includes both ChromiumOS `update_engine`
 </response>
 ```
 
-**Encoding note:** `<package hash_sha256>` is the payload SHA-256 as **lowercase hex**, because ChromiumOS `update_engine` decodes it with `base::HexStringToBytes` and rejects anything else with `kOmahaResponseInvalid`. `<action sha256>` and the `Offutt*` attributes are **Base64**.
+**Encoding note:** `<package hash_sha256>` is the payload SHA-256 as **lowercase hex**, because ChromiumOS `update_engine` decodes it with `base::HexStringToBytes` and rejects anything else with `kOmahaResponseInvalid`. `<package fp="1.<sha256_hex>">` is emitted alongside it so ChromiumOS `update_engine` (`OmahaRequestAction::CheckForRepeatedFpValues`) does not reject an empty `fp` matching an empty initial `last_fp` (`kRepeatedFpFromOmahaError`). `<action sha256>` and the `Offutt*` attributes are **Base64**.
 
 ## HTTP JSON & Artifact Endpoints
 

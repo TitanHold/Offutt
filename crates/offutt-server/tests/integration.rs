@@ -227,6 +227,12 @@ async fn omaha_serves_delta_full_noupdate_and_security_headers() {
             .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)),
         "hash_sha256 must be lowercase hex: {hash_attr}"
     );
+    let fp_attr = body
+        .split("fp=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("fp attribute present");
+    assert_eq!(fp_attr, format!("1.{hash_attr}"));
 
     // 2. Full update fallback (no delta_okay)
     let full_req_xml = delta_req_xml.replace("delta_okay=\"true\"", "delta_okay=\"false\"");
