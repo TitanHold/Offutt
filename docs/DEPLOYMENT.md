@@ -138,7 +138,7 @@ s3_presign_ttl_secs = 900
 TitaniumOS patch `0002-update-engine-offutt-pinning.patch` rejects any Omaha payload URL that does not start with `https://offutt.ca/`. That rules out a separate download host:
 
 - **Option A** must use a base URL under `https://offutt.ca/`, such as `https://offutt.ca/payloads` routed to the R2 bucket. A different host such as `https://dl.offutt.ca` makes every device reject the update.
-- **Option B** keeps the advertised URL on `https://offutt.ca/payloads/`, but update_engine then follows the `302` to `*.r2.cloudflarestorage.com` (or S3). Integrity still holds, because the SHA-256 hash and the RSA, Ed25519 and ML-DSA-87 signatures are checked after download. However, devices then talk directly to the storage provider, which reveals their IP addresses to a third party and makes downloads depend on that host. Prefer Option A, or local storage, for production.
+- **Option B** keeps the advertised URL on `https://offutt.ca/payloads/`, but update_engine then follows the `302` to `*.r2.cloudflarestorage.com` (or S3). Integrity still holds, because the SHA-256 and SHA-512 hashes and the RSA, Ed25519 and ML-DSA-87 signatures are checked after download. However, devices then talk directly to the storage provider, which reveals their IP addresses to a third party and makes downloads depend on that host. Prefer Option A, or local storage, for production.
 
 ## 5. Post-Quantum TLS 1.3 Reverse Proxy (`https://offutt.ca`)
 
