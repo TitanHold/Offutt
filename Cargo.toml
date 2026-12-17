@@ -16,7 +16,7 @@ repository = "https://github.com/TitanHold/Offutt"
 [workspace.dependencies]
 anyhow = "1"
 axum = "0.8"
-base64 = "0.22"
+base64 = "0.23"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 ed25519-dalek = { version = "3", features = ["rand_core", "pkcs8", "pem"] }
