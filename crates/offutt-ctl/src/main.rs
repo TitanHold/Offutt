@@ -7,21 +7,25 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{bail, Context, Result};
-use chrono::{Duration, Utc};
-use clap::{Parser, Subcommand};
+use chrono::{DateTime, Duration, Utc};
+use clap::{Parser, Subcommand, ValueEnum};
 use offutt_core::catalog::{
     normalize_channel_name, sign_catalog, verify_and_decode_with_options, Catalog, ChannelState, PayloadArtifact,
     ReleaseEntry, SignedCatalogEnvelope, DEFAULT_APP_ID, DEFAULT_BOARD,
 };
 use offutt_core::crypto::{
-    crau_metadata_size, generate_ed25519_keypair, generate_mldsa87_keypair, generate_rsa_keypair,
+    crau_metadata_size, ed25519_key_id, generate_ed25519_keypair, generate_mldsa87_keypair, generate_rsa_keypair,
     load_ed25519_signing_key, load_ed25519_verifying_key, load_mldsa87_private_key, load_mldsa87_public_key,
-    load_rsa_private_key, load_rsa_public_key, save_ed25519_keys, save_mldsa87_keys, save_rsa_keys, sha256_file,
-    sha256_prefix, sign_payload_ed25519, sign_payload_mldsa87, sign_rsa_sha256_digest_b64, verify_payload_ed25519,
-    verify_payload_mldsa87, verify_rsa_sha256_digest_b64, PayloadBinding,
+    load_rsa_private_key, load_rsa_public_key, mldsa87_key_id, save_ed25519_keys, save_mldsa87_keys, save_rsa_keys,
+    sha256_file, sha256_prefix, sign_payload_ed25519, sign_payload_mldsa87, sign_rsa_sha256_digest_b64,
+    verify_payload_ed25519, verify_payload_mldsa87, verify_rsa_sha256_digest_b64, PayloadBinding,
 };
 use offutt_core::crypto::{
     sign_bound_payload_ed25519, sign_bound_payload_mldsa87, verify_bound_payload_ed25519, verify_bound_payload_mldsa87,
+};
+use offutt_core::enterprise::{
+    parse_unsigned_payload, sign_envelope, verify_any_envelope, ActionParams, ActionPayload, AnySignedEnvelope,
+    EnrollPayload, LifecycleAction, PolicyPayload, VerifyOptions, ACTION_SCHEMA,
 };
 use offutt_core::{validate_payload_filename, ReleaseVersion};
 use rsa::pkcs8::{EncodePublicKey, LineEnding};
@@ -192,6 +196,112 @@ enum Commands {
         #[arg(long)]
         catalog: PathBuf,
     },
+
+    /// Generate offline hybrid PQC (Ed25519 + FIPS 204 ML-DSA-87) organization authority keys.
+    EntKeygen {
+        #[arg(long)]
+        out_dir: PathBuf,
+    },
+
+    /// Sign an enterprise enrollment manifest (`titanium-enroll-v1`).
+    SignEnroll {
+        #[arg(long = "in")]
+        input: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        keys: PathBuf,
+        #[arg(long)]
+        epoch: Option<u64>,
+        #[arg(long)]
+        ttl_hours: Option<i64>,
+    },
+
+    /// Sign an enterprise policy bundle (`titanium-policy-v1`).
+    SignPolicy {
+        #[arg(long = "in")]
+        input: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        keys: PathBuf,
+        #[arg(long)]
+        epoch: Option<u64>,
+        #[arg(long)]
+        ttl_hours: Option<i64>,
+    },
+
+    /// Sign a single bounded enterprise lifecycle action (`titanium-action-v1`).
+    SignAction {
+        #[arg(long)]
+        org: String,
+        #[arg(long)]
+        device_id: String,
+        #[arg(long)]
+        tpm_ek_sha256: String,
+        #[arg(long)]
+        seq: u64,
+        #[arg(long, value_enum)]
+        action: CliLifecycleAction,
+        #[arg(long, default_value_t = 60)]
+        ttl_minutes: i64,
+        #[arg(long)]
+        action_id: Option<String>,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long)]
+        grace_seconds: Option<u32>,
+        #[arg(long)]
+        keys: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+
+    /// Verify a hybrid-signed enterprise envelope (`titanium-enroll-v1`, `titanium-policy-v1`, or `titanium-action-v1`).
+    VerifyEnvelope {
+        #[arg(long = "in")]
+        input: PathBuf,
+        #[arg(long)]
+        keys: PathBuf,
+        #[arg(long)]
+        expected_org: Option<String>,
+        #[arg(long)]
+        min_epoch: Option<u64>,
+        #[arg(long)]
+        last_action_seq: Option<u64>,
+        #[arg(long)]
+        expected_device_id: Option<String>,
+        #[arg(long)]
+        expected_tpm_ek: Option<String>,
+        #[arg(long)]
+        allow_expired: bool,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliLifecycleAction {
+    #[value(name = "FORCE_OTA_CHECK")]
+    ForceOtaCheck,
+    #[value(name = "LOCK_SESSION")]
+    LockSession,
+    #[value(name = "REVOKE_AUTH_LEASE")]
+    RevokeAuthLease,
+    #[value(name = "REBOOT_SCHEDULED")]
+    RebootScheduled,
+    #[value(name = "REMOTE_WIPE")]
+    RemoteWipe,
+}
+
+impl From<CliLifecycleAction> for LifecycleAction {
+    fn from(value: CliLifecycleAction) -> Self {
+        match value {
+            CliLifecycleAction::ForceOtaCheck => Self::ForceOtaCheck,
+            CliLifecycleAction::LockSession => Self::LockSession,
+            CliLifecycleAction::RevokeAuthLease => Self::RevokeAuthLease,
+            CliLifecycleAction::RebootScheduled => Self::RebootScheduled,
+            CliLifecycleAction::RemoteWipe => Self::RemoteWipe,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -342,6 +452,65 @@ fn run(cli: Cli) -> Result<()> {
             ttl_hours,
         } => cmd_refresh_catalog(&catalog, &ed25519_key, &mldsa87_key, &mldsa87_pubkey, ttl_hours),
         Commands::Inspect { catalog } => cmd_inspect(&catalog),
+        Commands::EntKeygen { out_dir } => cmd_ent_keygen(&out_dir),
+        Commands::SignEnroll {
+            input,
+            out,
+            keys,
+            epoch,
+            ttl_hours,
+        } => cmd_sign_enroll(&input, &out, &keys, epoch, ttl_hours),
+        Commands::SignPolicy {
+            input,
+            out,
+            keys,
+            epoch,
+            ttl_hours,
+        } => cmd_sign_policy(&input, &out, &keys, epoch, ttl_hours),
+        Commands::SignAction {
+            org,
+            device_id,
+            tpm_ek_sha256,
+            seq,
+            action,
+            ttl_minutes,
+            action_id,
+            reason,
+            grace_seconds,
+            keys,
+            out,
+        } => cmd_sign_action(SignActionArgs {
+            org,
+            device_id,
+            tpm_ek_sha256,
+            seq,
+            action: action.into(),
+            ttl_minutes,
+            action_id,
+            reason,
+            grace_seconds,
+            keys,
+            out,
+        }),
+        Commands::VerifyEnvelope {
+            input,
+            keys,
+            expected_org,
+            min_epoch,
+            last_action_seq,
+            expected_device_id,
+            expected_tpm_ek,
+            allow_expired,
+        } => cmd_verify_envelope(VerifyEnvelopeArgs {
+            input,
+            keys,
+            expected_org,
+            min_epoch,
+            last_action_seq,
+            expected_device_id,
+            expected_tpm_ek,
+            allow_expired,
+        }),
     }
 }
 
@@ -933,4 +1102,280 @@ fn resolve_metadata_size(file: &Path, explicit: Option<u64>, allow_whole_file: b
             file.display()
         ),
     }
+}
+
+fn now_utc_whole_secs() -> DateTime<Utc> {
+    DateTime::from_timestamp(Utc::now().timestamp(), 0).expect("current UTC timestamp in range")
+}
+
+fn checked_expiry_minutes(now: DateTime<Utc>, ttl_minutes: i64) -> Result<DateTime<Utc>> {
+    if ttl_minutes <= 0 {
+        bail!("--ttl-minutes must be positive");
+    }
+    let ttl = Duration::try_minutes(ttl_minutes).context("--ttl-minutes overflows duration range")?;
+    now.checked_add_signed(ttl)
+        .context("--ttl-minutes overflows UTC timestamp range")
+}
+
+fn resolve_key_file(keys_dir: &Path, primary: &str, fallback: &str) -> Result<PathBuf> {
+    let p = keys_dir.join(primary);
+    if p.is_file() {
+        return Ok(p);
+    }
+    let f = keys_dir.join(fallback);
+    if f.is_file() {
+        return Ok(f);
+    }
+    bail!(
+        "key file not found in '{}' (expected '{}' or '{}')",
+        keys_dir.display(),
+        primary,
+        fallback
+    )
+}
+
+fn load_enterprise_signing_keys(
+    keys_dir: &Path,
+) -> Result<(
+    ed25519_dalek::SigningKey,
+    fips204::ml_dsa_87::PrivateKey,
+    fips204::ml_dsa_87::PublicKey,
+)> {
+    let ed_key_path = resolve_key_file(keys_dir, "org-ed25519.key", "offutt-ed25519.key")?;
+    let pqc_key_path = resolve_key_file(keys_dir, "org-mldsa87.key", "offutt-mldsa87.key")?;
+    let pqc_pub_path = resolve_key_file(keys_dir, "org-mldsa87.pub", "offutt-mldsa87.pub")?;
+
+    let ed_sk = load_ed25519_signing_key(&ed_key_path)?;
+    let pqc_sk = load_mldsa87_private_key(&pqc_key_path)?;
+    let pqc_pk = load_mldsa87_public_key(&pqc_pub_path)?;
+    Ok((ed_sk, pqc_sk, pqc_pk))
+}
+
+fn load_enterprise_verifying_keys(
+    keys_dir: &Path,
+) -> Result<(ed25519_dalek::VerifyingKey, fips204::ml_dsa_87::PublicKey)> {
+    let ed_pub_path = resolve_key_file(keys_dir, "org-ed25519.pub", "offutt-ed25519.pub")?;
+    let pqc_pub_path = resolve_key_file(keys_dir, "org-mldsa87.pub", "offutt-mldsa87.pub")?;
+
+    let ed_vk = load_ed25519_verifying_key(&ed_pub_path)?;
+    let pqc_pk = load_mldsa87_public_key(&pqc_pub_path)?;
+    Ok((ed_vk, pqc_pk))
+}
+
+fn cmd_ent_keygen(out_dir: &Path) -> Result<()> {
+    fs::create_dir_all(out_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(out_dir, fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("failed to set mode 0700 on key directory '{}'", out_dir.display()))?;
+    }
+
+    let (ed_sk, ed_vk) = generate_ed25519_keypair();
+    save_ed25519_keys(
+        &ed_sk,
+        &out_dir.join("org-ed25519.key"),
+        &out_dir.join("org-ed25519.pub"),
+    )?;
+
+    let (pqc_pk, pqc_sk) = generate_mldsa87_keypair()?;
+    save_mldsa87_keys(
+        &pqc_pk,
+        &pqc_sk,
+        &out_dir.join("org-mldsa87.key"),
+        &out_dir.join("org-mldsa87.pub"),
+    )?;
+
+    println!(
+        "Generated TitaniumOS enterprise authority keys in {}:",
+        out_dir.display()
+    );
+    println!("  org-ed25519.key  (mode 0600, keep offline)");
+    println!("  org-ed25519.pub  (key_id={})", ed25519_key_id(&ed_vk));
+    println!("  org-mldsa87.key  (mode 0600, FIPS 204 ML-DSA-87, keep offline)");
+    println!("  org-mldsa87.pub  (pqc_key_id={})", mldsa87_key_id(&pqc_pk));
+    Ok(())
+}
+
+fn cmd_sign_enroll(
+    input: &Path,
+    out: &Path,
+    keys_dir: &Path,
+    epoch: Option<u64>,
+    ttl_hours: Option<i64>,
+) -> Result<()> {
+    let raw =
+        fs::read_to_string(input).with_context(|| format!("failed to read enrollment JSON '{}'", input.display()))?;
+    let mut payload: EnrollPayload = parse_unsigned_payload(&raw)?;
+    if let Some(ep) = epoch {
+        payload.epoch = ep;
+    }
+    if let Some(hours) = ttl_hours {
+        let now = now_utc_whole_secs();
+        payload.issued_at = now;
+        payload.expires_at = checked_expiry(now, hours)?;
+    }
+
+    let (ed_sk, pqc_sk, pqc_pk) = load_enterprise_signing_keys(keys_dir)?;
+    let envelope = sign_envelope(&payload, &ed_sk, &pqc_sk, &pqc_pk)?;
+    write_json_atomic(out, &envelope)?;
+    println!(
+        "Signed titanium-enroll-v1 -> {} (org={} epoch={} key_id={} pqc_key_id={} expires_at={})",
+        out.display(),
+        envelope.payload.org_id,
+        envelope.payload.epoch,
+        envelope.key_id,
+        envelope.pqc_key_id,
+        envelope.payload.expires_at.to_rfc3339()
+    );
+    Ok(())
+}
+
+fn cmd_sign_policy(
+    input: &Path,
+    out: &Path,
+    keys_dir: &Path,
+    epoch: Option<u64>,
+    ttl_hours: Option<i64>,
+) -> Result<()> {
+    let raw = fs::read_to_string(input).with_context(|| format!("failed to read policy JSON '{}'", input.display()))?;
+    let mut payload: PolicyPayload = parse_unsigned_payload(&raw)?;
+    if let Some(ep) = epoch {
+        payload.policy_epoch = ep;
+    }
+    if let Some(hours) = ttl_hours {
+        let now = now_utc_whole_secs();
+        payload.issued_at = now;
+        payload.expires_at = checked_expiry(now, hours)?;
+    }
+
+    let (ed_sk, pqc_sk, pqc_pk) = load_enterprise_signing_keys(keys_dir)?;
+    let envelope = sign_envelope(&payload, &ed_sk, &pqc_sk, &pqc_pk)?;
+    write_json_atomic(out, &envelope)?;
+    println!(
+        "Signed titanium-policy-v1 -> {} (org={} scope={} policy_epoch={} key_id={} pqc_key_id={} expires_at={})",
+        out.display(),
+        envelope.payload.org_id,
+        envelope.payload.scope,
+        envelope.payload.policy_epoch,
+        envelope.key_id,
+        envelope.pqc_key_id,
+        envelope.payload.expires_at.to_rfc3339()
+    );
+    Ok(())
+}
+
+struct SignActionArgs {
+    org: String,
+    device_id: String,
+    tpm_ek_sha256: String,
+    seq: u64,
+    action: LifecycleAction,
+    ttl_minutes: i64,
+    action_id: Option<String>,
+    reason: Option<String>,
+    grace_seconds: Option<u32>,
+    keys: PathBuf,
+    out: PathBuf,
+}
+
+fn cmd_sign_action(args: SignActionArgs) -> Result<()> {
+    let now = now_utc_whole_secs();
+    let expires_at = checked_expiry_minutes(now, args.ttl_minutes)?;
+    let action_id = args
+        .action_id
+        .unwrap_or_else(|| format!("act-{}-{:05}", now.format("%Y%m%d"), args.seq));
+
+    let payload = ActionPayload {
+        schema: ACTION_SCHEMA.to_string(),
+        org_id: args.org,
+        action_id,
+        target_device_id: args.device_id,
+        tpm_ek_sha256: args.tpm_ek_sha256,
+        action_seq: args.seq,
+        action: args.action,
+        params: ActionParams {
+            reason: args.reason,
+            grace_seconds: args.grace_seconds,
+        },
+        issued_at: now,
+        expires_at,
+    };
+
+    let (ed_sk, pqc_sk, pqc_pk) = load_enterprise_signing_keys(&args.keys)?;
+    let envelope = sign_envelope(&payload, &ed_sk, &pqc_sk, &pqc_pk)?;
+    write_json_atomic(&args.out, &envelope)?;
+    println!(
+        "Signed titanium-action-v1 -> {} (org={} device={} seq={} action={} key_id={} pqc_key_id={} expires_at={})",
+        args.out.display(),
+        envelope.payload.org_id,
+        envelope.payload.target_device_id,
+        envelope.payload.action_seq,
+        envelope.payload.action.as_str(),
+        envelope.key_id,
+        envelope.pqc_key_id,
+        envelope.payload.expires_at.to_rfc3339()
+    );
+    Ok(())
+}
+
+struct VerifyEnvelopeArgs {
+    input: PathBuf,
+    keys: PathBuf,
+    expected_org: Option<String>,
+    min_epoch: Option<u64>,
+    last_action_seq: Option<u64>,
+    expected_device_id: Option<String>,
+    expected_tpm_ek: Option<String>,
+    allow_expired: bool,
+}
+
+fn cmd_verify_envelope(args: VerifyEnvelopeArgs) -> Result<()> {
+    let (ed_vk, pqc_pk) = load_enterprise_verifying_keys(&args.keys)?;
+    let raw = fs::read_to_string(&args.input)
+        .with_context(|| format!("failed to read envelope '{}'", args.input.display()))?;
+    let opts = VerifyOptions {
+        now: now_utc_whole_secs(),
+        allow_expired: args.allow_expired,
+        expected_org_id: args.expected_org,
+        min_epoch: args.min_epoch,
+        last_action_seq: args.last_action_seq,
+        expected_device_id: args.expected_device_id,
+        expected_tpm_ek_sha256: args.expected_tpm_ek,
+    };
+
+    let verified = verify_any_envelope(&raw, &ed_vk, &pqc_pk, &opts)?;
+    match &verified {
+        AnySignedEnvelope::Enroll(e) => println!(
+            "Envelope OK: schema={} org_id={} epoch={} key_id={} pqc_key_id={} expires_at={}",
+            verified.schema(),
+            e.payload.org_id,
+            e.payload.epoch,
+            e.key_id,
+            e.pqc_key_id,
+            e.payload.expires_at.to_rfc3339()
+        ),
+        AnySignedEnvelope::Policy(p) => println!(
+            "Envelope OK: schema={} org_id={} scope={} policy_epoch={} key_id={} pqc_key_id={} expires_at={}",
+            verified.schema(),
+            p.payload.org_id,
+            p.payload.scope,
+            p.payload.policy_epoch,
+            p.key_id,
+            p.pqc_key_id,
+            p.payload.expires_at.to_rfc3339()
+        ),
+        AnySignedEnvelope::Action(a) => println!(
+            "Envelope OK: schema={} org_id={} device={} seq={} action={} key_id={} pqc_key_id={} expires_at={}",
+            verified.schema(),
+            a.payload.org_id,
+            a.payload.target_device_id,
+            a.payload.action_seq,
+            a.payload.action.as_str(),
+            a.key_id,
+            a.pqc_key_id,
+            a.payload.expires_at.to_rfc3339()
+        ),
+    }
+    Ok(())
 }

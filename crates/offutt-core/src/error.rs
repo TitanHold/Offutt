@@ -22,6 +22,18 @@ pub enum OffuttError {
     #[error("invalid catalog: {0}")]
     InvalidCatalog(String),
 
+    #[error("invalid enterprise envelope: {0}")]
+    InvalidEnvelope(String),
+
+    #[error("enterprise envelope expired at {expires_at} (current time: {now})")]
+    EnvelopeExpired { expires_at: String, now: String },
+
+    #[error("enterprise envelope epoch regression: candidate {candidate} < minimum {current}")]
+    EnvelopeEpochRegression { current: u64, candidate: u64 },
+
+    #[error("enterprise action sequence replay/regression: candidate {candidate_seq} <= last executed {last_seq}")]
+    ActionReplay { last_seq: u64, candidate_seq: u64 },
+
     #[error("invalid Omaha XML request: {0}")]
     InvalidOmahaXml(String),
 

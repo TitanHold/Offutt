@@ -1,0 +1,1970 @@
+//! Offline hybrid PQC (`Ed25519 + NIST FIPS 204 ML-DSA-87`) enterprise envelopes
+//! for TitaniumOS fleet management (`titanium-enroll-v1`, `titanium-policy-v1`,
+//! and `titanium-action-v1`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+use chrono::{DateTime, Utc};
+use ed25519_dalek::{SigningKey, VerifyingKey};
+use fips204::ml_dsa_87;
+use fips204::traits::SerDes;
+use serde::de::{self, DeserializeOwned, MapAccess, SeqAccess, Visitor};
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use subtle::ConstantTimeEq;
+
+use crate::catalog::CANONICAL_CHANNELS;
+use crate::crypto::{
+    ed25519_key_id, mldsa87_key_id, sign_ed25519_b64, sign_mldsa87_b64, verify_ed25519_b64, verify_mldsa87_b64,
+};
+use crate::error::{OffuttError, Result};
+
+pub const ENROLL_SCHEMA: &str = "titanium-enroll-v1";
+pub const ENROLL_DOMAIN_PREFIX: &[u8] = b"titanium-enroll-v1:";
+pub const ENROLL_MLDSA_CONTEXT: &[u8] = b"titanium-enroll-v1";
+/// Maximum allowed TTL for enrollment bundles (90 days).
+pub const MAX_ENROLL_TTL_SECS: i64 = 90 * 86_400;
+
+pub const POLICY_SCHEMA: &str = "titanium-policy-v1";
+pub const POLICY_DOMAIN_PREFIX: &[u8] = b"titanium-policy-v1:";
+pub const POLICY_MLDSA_CONTEXT: &[u8] = b"titanium-policy-v1";
+/// Maximum allowed TTL for policy bundles (30 days).
+pub const MAX_POLICY_TTL_SECS: i64 = 30 * 86_400;
+
+pub const ACTION_SCHEMA: &str = "titanium-action-v1";
+pub const ACTION_DOMAIN_PREFIX: &[u8] = b"titanium-action-v1:";
+pub const ACTION_MLDSA_CONTEXT: &[u8] = b"titanium-action-v1";
+/// Maximum allowed TTL for bounded lifecycle actions (7 days).
+pub const MAX_ACTION_TTL_SECS: i64 = 7 * 86_400;
+
+/// Maximum permitted future skew for `issued_at` relative to `now` (5 minutes).
+pub const MAX_CLOCK_SKEW_SECS: i64 = 300;
+/// Maximum permitted `grace_seconds` for `REBOOT_SCHEDULED` (24 hours).
+pub const MAX_REBOOT_GRACE_SECONDS: u32 = 86_400;
+
+const RESERVED_SIG_FIELDS: [&str; 4] = [
+    "key_id",
+    "pqc_key_id",
+    "signature_ed25519_b64",
+    "signature_ml_dsa_87_b64",
+];
+
+/// Strict RFC 3339 UTC whole-second timestamp serialization (`YYYY-MM-DDTHH:MM:SSZ`).
+///
+/// Rejects subsecond precision and non-`Z` offsets on parse so canonical JSON
+/// roundtrips losslessly with zero timestamp malleability.
+pub mod rfc3339_utc_secs {
+    use chrono::{DateTime, SecondsFormat, Utc};
+    use serde::{self, Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(dt: &DateTime<Utc>, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let formatted = dt.to_rfc3339_opts(SecondsFormat::Secs, true);
+        serializer.serialize_str(&formatted)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> std::result::Result<DateTime<Utc>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        if !raw.ends_with('Z') {
+            return Err(serde::de::Error::custom(
+                "timestamp must be canonical RFC 3339 UTC ending in 'Z'",
+            ));
+        }
+        let parsed = DateTime::parse_from_rfc3339(&raw)
+            .map_err(|e| serde::de::Error::custom(format!("invalid RFC 3339 timestamp '{raw}': {e}")))?;
+        if parsed.timestamp_subsec_nanos() != 0 {
+            return Err(serde::de::Error::custom(
+                "timestamp must have whole-second precision (no fractional seconds)",
+            ));
+        }
+        let utc = parsed.with_timezone(&Utc);
+        let canonical = utc.to_rfc3339_opts(SecondsFormat::Secs, true);
+        if raw != canonical {
+            return Err(serde::de::Error::custom(format!(
+                "timestamp '{raw}' is not in canonical RFC 3339 UTC form '{canonical}'"
+            )));
+        }
+        Ok(utc)
+    }
+}
+
+/// Control-plane backend mode selected during enterprise enrollment.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BackendMode {
+    CloudflareZt,
+    SynologyTierA,
+    SynologyTierB,
+    WindowsAdTierA,
+    WindowsAdTierB,
+}
+
+/// Directory schema profile for direct pure-Rust LDAPS (`TCP/636`) queries.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LdapsSchema {
+    AdMemberof,
+    Rfc2307Posix,
+}
+
+/// Allowed enterprise session and cryptohome vault modes.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionMode {
+    Persistent,
+    Ephemeral,
+    ManagedGuest,
+    KioskPwa,
+}
+
+/// Privacy-bounded enterprise telemetry tiers.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TelemetryTier {
+    None,
+    HealthOnly,
+    SecurityAudit,
+    FullFleet,
+}
+
+/// DNS-over-HTTPS mode for managed devices.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DohMode {
+    Secure,
+    Automatic,
+}
+
+/// Managed VPN / Zero Trust tunnel mode.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TunnelMode {
+    None,
+    Warp,
+    Wireguard,
+    Ikev2,
+}
+
+/// Strict 5-action allowlist for offline-signed lifecycle actions (`ADR-ENT-006`).
+///
+/// Arbitrary commands or script payloads are rejected at schema parse time.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum LifecycleAction {
+    ForceOtaCheck,
+    LockSession,
+    RevokeAuthLease,
+    RebootScheduled,
+    RemoteWipe,
+}
+
+impl LifecycleAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ForceOtaCheck => "FORCE_OTA_CHECK",
+            Self::LockSession => "LOCK_SESSION",
+            Self::RevokeAuthLease => "REVOKE_AUTH_LEASE",
+            Self::RebootScheduled => "REBOOT_SCHEDULED",
+            Self::RemoteWipe => "REMOTE_WIPE",
+        }
+    }
+}
+
+/// Unsigned payload of a `titanium-enroll-v1` enrollment bundle.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EnrollPayload {
+    pub schema: String,
+    pub org_id: String,
+    pub org_display_name: String,
+    pub backend_mode: BackendMode,
+    #[serde(with = "rfc3339_utc_secs")]
+    pub issued_at: DateTime<Utc>,
+    #[serde(with = "rfc3339_utc_secs")]
+    pub expires_at: DateTime<Utc>,
+    pub epoch: u64,
+    pub endpoints: EnrollEndpoints,
+    pub trust_anchors: EnrollTrustAnchors,
+    pub device_pin: DevicePinPolicy,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EnrollEndpoints {
+    pub policy_url: String,
+    #[serde(default)]
+    pub actions_url: Option<String>,
+    #[serde(default)]
+    pub offutt_mirror_url: Option<String>,
+    #[serde(default)]
+    pub oidc_issuer: Option<String>,
+    #[serde(default)]
+    pub oidc_client_id: Option<String>,
+    #[serde(default)]
+    pub ldaps_urls: Vec<String>,
+    #[serde(default)]
+    pub ldaps_schema: Option<LdapsSchema>,
+    #[serde(default)]
+    pub ldaps_base_dn: Option<String>,
+    #[serde(default)]
+    pub ad_nested_groups: bool,
+    #[serde(default)]
+    pub syslog_tls_host: Option<String>,
+    #[serde(default)]
+    pub telemetry_api_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EnrollTrustAnchors {
+    pub org_ed25519_pubkey_b64: String,
+    pub org_mldsa87_pubkey_b64: String,
+    pub org_tls_ca_pem_sha256: String,
+    #[serde(default)]
+    pub offutt_ed25519_pubkey_b64: Option<String>,
+    #[serde(default)]
+    pub offutt_mldsa87_pubkey_b64: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DevicePinPolicy {
+    pub allow_re_enroll_same_org: bool,
+    pub require_tpm_ek_attestation: bool,
+    pub require_chaps_mtls: bool,
+}
+
+/// Unsigned payload of a `titanium-policy-v1` policy bundle.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyPayload {
+    pub schema: String,
+    pub org_id: String,
+    pub scope: String,
+    pub policy_epoch: u64,
+    #[serde(with = "rfc3339_utc_secs")]
+    pub issued_at: DateTime<Utc>,
+    #[serde(with = "rfc3339_utc_secs")]
+    pub expires_at: DateTime<Utc>,
+    pub auth: AuthPolicy,
+    pub network_onc: NetworkOncPolicy,
+    pub browser_policy: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub usbguard_allowlist_rules: Vec<String>,
+    pub offutt: OffuttPolicy,
+    pub telemetry: TelemetryPolicy,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct KioskPwaConfig {
+    pub kiosk_app_url: String,
+    #[serde(default)]
+    pub watchdog_timeout_seconds: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AuthPolicy {
+    pub session_modes_allowed: Vec<SessionMode>,
+    pub offline_lease_ttl_hours: u32,
+    pub min_password_length: u8,
+    pub allow_pin_unlock: bool,
+    pub pin_min_length: u8,
+    pub idle_lock_seconds: u32,
+    #[serde(default)]
+    pub kiosk_pwa: Option<KioskPwaConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Wifi8021xPolicy {
+    pub ssid: String,
+    pub eap: String,
+    pub use_chaps_system_cert: bool,
+    pub server_ca_sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TunnelPolicy {
+    pub mode: TunnelMode,
+    #[serde(default)]
+    pub warp_org: Option<String>,
+    #[serde(default)]
+    pub wireguard_endpoint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkOncPolicy {
+    #[serde(default)]
+    pub org_ca_pem_b64: Option<String>,
+    pub doh_mode: DohMode,
+    #[serde(default)]
+    pub doh_templates: Option<String>,
+    #[serde(default)]
+    pub wifi_8021x: Option<Wifi8021xPolicy>,
+    pub tunnel: TunnelPolicy,
+    #[serde(default)]
+    pub allowed_enterprise_cidrs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OffuttPolicy {
+    #[serde(default)]
+    pub mirror_url: Option<String>,
+    pub channel: String,
+    #[serde(default)]
+    pub target_version_prefix: Option<String>,
+    #[serde(default)]
+    pub min_allowed_version: Option<String>,
+    pub scatter_max_days: u32,
+    #[serde(default)]
+    pub maintenance_window_utc: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TelemetryPolicy {
+    pub tier: TelemetryTier,
+    pub heartbeat_interval_seconds: u32,
+    pub syslog_tls_enabled: bool,
+}
+
+/// Strictly bounded parameters for `titanium-action-v1`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ActionParams {
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub grace_seconds: Option<u32>,
+}
+
+/// Unsigned payload of a `titanium-action-v1` bounded lifecycle action.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ActionPayload {
+    pub schema: String,
+    pub org_id: String,
+    pub action_id: String,
+    pub target_device_id: String,
+    pub tpm_ek_sha256: String,
+    pub action_seq: u64,
+    pub action: LifecycleAction,
+    #[serde(default)]
+    pub params: ActionParams,
+    #[serde(with = "rfc3339_utc_secs")]
+    pub issued_at: DateTime<Utc>,
+    #[serde(with = "rfc3339_utc_secs")]
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Trait implemented by enterprise envelope payload types to bind domain
+/// separation, schema validation, and anti-freeze bounds.
+pub trait EnterprisePayload: Serialize + DeserializeOwned {
+    const SCHEMA: &'static str;
+    const DOMAIN_PREFIX: &'static [u8];
+    const MLDSA_CONTEXT: &'static [u8];
+    const MAX_TTL_SECS: i64;
+
+    fn schema(&self) -> &str;
+    fn org_id(&self) -> &str;
+    fn issued_at(&self) -> DateTime<Utc>;
+    fn expires_at(&self) -> DateTime<Utc>;
+    fn validate_payload(&self) -> Result<()>;
+}
+
+impl EnterprisePayload for EnrollPayload {
+    const SCHEMA: &'static str = ENROLL_SCHEMA;
+    const DOMAIN_PREFIX: &'static [u8] = ENROLL_DOMAIN_PREFIX;
+    const MLDSA_CONTEXT: &'static [u8] = ENROLL_MLDSA_CONTEXT;
+    const MAX_TTL_SECS: i64 = MAX_ENROLL_TTL_SECS;
+
+    fn schema(&self) -> &str {
+        &self.schema
+    }
+
+    fn org_id(&self) -> &str {
+        &self.org_id
+    }
+
+    fn issued_at(&self) -> DateTime<Utc> {
+        self.issued_at
+    }
+
+    fn expires_at(&self) -> DateTime<Utc> {
+        self.expires_at
+    }
+
+    fn validate_payload(&self) -> Result<()> {
+        if self.schema != Self::SCHEMA {
+            return Err(OffuttError::InvalidEnvelope(format!(
+                "unexpected enrollment schema '{}' (expected '{}')",
+                self.schema,
+                Self::SCHEMA
+            )));
+        }
+        validate_org_id(&self.org_id)?;
+        validate_no_control_chars("org_display_name", &self.org_display_name, 256, true)?;
+        if self.epoch == 0 {
+            return Err(OffuttError::InvalidEnvelope("enrollment epoch must be >= 1".into()));
+        }
+        validate_https_url("endpoints.policy_url", &self.endpoints.policy_url)?;
+        if let Some(ref url) = self.endpoints.actions_url {
+            validate_https_url("endpoints.actions_url", url)?;
+        }
+        if let Some(ref url) = self.endpoints.offutt_mirror_url {
+            validate_https_url("endpoints.offutt_mirror_url", url)?;
+        }
+        if let Some(ref url) = self.endpoints.oidc_issuer {
+            validate_https_url("endpoints.oidc_issuer", url)?;
+        }
+        if let Some(ref cid) = self.endpoints.oidc_client_id {
+            validate_no_control_chars("endpoints.oidc_client_id", cid, 256, true)?;
+        }
+        for url in &self.endpoints.ldaps_urls {
+            validate_ldaps_url("endpoints.ldaps_urls", url)?;
+        }
+        if let Some(ref dn) = self.endpoints.ldaps_base_dn {
+            validate_no_control_chars("endpoints.ldaps_base_dn", dn, 512, true)?;
+        }
+        if let Some(ref host) = self.endpoints.syslog_tls_host {
+            validate_host_port("endpoints.syslog_tls_host", host)?;
+        }
+        if let Some(ref url) = self.endpoints.telemetry_api_url {
+            validate_https_url("endpoints.telemetry_api_url", url)?;
+        }
+        validate_ed25519_pubkey_b64(
+            "trust_anchors.org_ed25519_pubkey_b64",
+            &self.trust_anchors.org_ed25519_pubkey_b64,
+        )?;
+        validate_mldsa87_pubkey_b64(
+            "trust_anchors.org_mldsa87_pubkey_b64",
+            &self.trust_anchors.org_mldsa87_pubkey_b64,
+        )?;
+        validate_hex_exact(
+            "trust_anchors.org_tls_ca_pem_sha256",
+            &self.trust_anchors.org_tls_ca_pem_sha256,
+            64,
+        )?;
+        if self.trust_anchors.offutt_ed25519_pubkey_b64.is_some()
+            != self.trust_anchors.offutt_mldsa87_pubkey_b64.is_some()
+        {
+            return Err(OffuttError::InvalidEnvelope(
+                "trust_anchors.offutt_ed25519_pubkey_b64 and trust_anchors.offutt_mldsa87_pubkey_b64 must either both be present or both be null".into(),
+            ));
+        }
+        if let Some(ref pk) = self.trust_anchors.offutt_ed25519_pubkey_b64 {
+            validate_ed25519_pubkey_b64("trust_anchors.offutt_ed25519_pubkey_b64", pk)?;
+        }
+        if let Some(ref pk) = self.trust_anchors.offutt_mldsa87_pubkey_b64 {
+            validate_mldsa87_pubkey_b64("trust_anchors.offutt_mldsa87_pubkey_b64", pk)?;
+        }
+        Ok(())
+    }
+}
+
+impl EnterprisePayload for PolicyPayload {
+    const SCHEMA: &'static str = POLICY_SCHEMA;
+    const DOMAIN_PREFIX: &'static [u8] = POLICY_DOMAIN_PREFIX;
+    const MLDSA_CONTEXT: &'static [u8] = POLICY_MLDSA_CONTEXT;
+    const MAX_TTL_SECS: i64 = MAX_POLICY_TTL_SECS;
+
+    fn schema(&self) -> &str {
+        &self.schema
+    }
+
+    fn org_id(&self) -> &str {
+        &self.org_id
+    }
+
+    fn issued_at(&self) -> DateTime<Utc> {
+        self.issued_at
+    }
+
+    fn expires_at(&self) -> DateTime<Utc> {
+        self.expires_at
+    }
+
+    fn validate_payload(&self) -> Result<()> {
+        if self.schema != Self::SCHEMA {
+            return Err(OffuttError::InvalidEnvelope(format!(
+                "unexpected policy schema '{}' (expected '{}')",
+                self.schema,
+                Self::SCHEMA
+            )));
+        }
+        validate_org_id(&self.org_id)?;
+        validate_no_control_chars("scope", &self.scope, 256, true)?;
+        if self.policy_epoch == 0 {
+            return Err(OffuttError::InvalidEnvelope("policy_epoch must be >= 1".into()));
+        }
+        if self.auth.session_modes_allowed.is_empty() {
+            return Err(OffuttError::InvalidEnvelope(
+                "auth.session_modes_allowed cannot be empty".into(),
+            ));
+        }
+        if let Some(ref kiosk) = self.auth.kiosk_pwa {
+            validate_https_url("auth.kiosk_pwa.kiosk_app_url", &kiosk.kiosk_app_url)?;
+        }
+        if let Some(ref ca_b64) = self.network_onc.org_ca_pem_b64 {
+            if ca_b64.is_empty() || BASE64.decode(ca_b64).is_err() {
+                return Err(OffuttError::InvalidEnvelope(
+                    "network_onc.org_ca_pem_b64 must be valid non-empty base64".into(),
+                ));
+            }
+        }
+        if let Some(ref doh) = self.network_onc.doh_templates {
+            validate_https_url("network_onc.doh_templates", doh)?;
+        }
+        if let Some(ref wifi) = self.network_onc.wifi_8021x {
+            validate_no_control_chars("network_onc.wifi_8021x.ssid", &wifi.ssid, 64, true)?;
+            validate_no_control_chars("network_onc.wifi_8021x.eap", &wifi.eap, 32, true)?;
+            validate_hex_exact("network_onc.wifi_8021x.server_ca_sha256", &wifi.server_ca_sha256, 64)?;
+        }
+        if let Some(ref url) = self.offutt.mirror_url {
+            validate_https_url("offutt.mirror_url", url)?;
+        }
+        if !CANONICAL_CHANNELS.contains(&self.offutt.channel.as_str()) {
+            return Err(OffuttError::InvalidEnvelope(format!(
+                "offutt.channel '{}' is not a canonical channel ({:?})",
+                self.offutt.channel, CANONICAL_CHANNELS
+            )));
+        }
+        if let Some(ref min_ver) = self.offutt.min_allowed_version {
+            validate_strict_release_version(min_ver)?;
+        }
+        for rule in &self.usbguard_allowlist_rules {
+            validate_no_control_chars("usbguard_allowlist_rules", rule, 512, true)?;
+        }
+        Ok(())
+    }
+}
+
+impl EnterprisePayload for ActionPayload {
+    const SCHEMA: &'static str = ACTION_SCHEMA;
+    const DOMAIN_PREFIX: &'static [u8] = ACTION_DOMAIN_PREFIX;
+    const MLDSA_CONTEXT: &'static [u8] = ACTION_MLDSA_CONTEXT;
+    const MAX_TTL_SECS: i64 = MAX_ACTION_TTL_SECS;
+
+    fn schema(&self) -> &str {
+        &self.schema
+    }
+
+    fn org_id(&self) -> &str {
+        &self.org_id
+    }
+
+    fn issued_at(&self) -> DateTime<Utc> {
+        self.issued_at
+    }
+
+    fn expires_at(&self) -> DateTime<Utc> {
+        self.expires_at
+    }
+
+    fn validate_payload(&self) -> Result<()> {
+        if self.schema != Self::SCHEMA {
+            return Err(OffuttError::InvalidEnvelope(format!(
+                "unexpected action schema '{}' (expected '{}')",
+                self.schema,
+                Self::SCHEMA
+            )));
+        }
+        validate_org_id(&self.org_id)?;
+        validate_safe_id("action_id", &self.action_id)?;
+        validate_safe_id("target_device_id", &self.target_device_id)?;
+        validate_hex_exact("tpm_ek_sha256", &self.tpm_ek_sha256, 64)?;
+        if self.action_seq == 0 {
+            return Err(OffuttError::InvalidEnvelope("action_seq must be >= 1".into()));
+        }
+        if let Some(ref reason) = self.params.reason {
+            validate_no_control_chars("params.reason", reason, 256, false)?;
+        }
+        if let Some(grace) = self.params.grace_seconds {
+            if grace > MAX_REBOOT_GRACE_SECONDS {
+                return Err(OffuttError::InvalidEnvelope(format!(
+                    "params.grace_seconds {grace} exceeds maximum {MAX_REBOOT_GRACE_SECONDS}"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Flat dual-signed enterprise envelope (`Ed25519 + FIPS 204 ML-DSA-87`).
+///
+/// On the wire this serializes as a single JSON object combining the payload
+/// fields with `key_id`, `pqc_key_id`, `signature_ed25519_b64`, and
+/// `signature_ml_dsa_87_b64`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedEnvelope<T> {
+    pub payload: T,
+    pub key_id: String,
+    pub pqc_key_id: String,
+    pub signature_ed25519_b64: String,
+    pub signature_ml_dsa_87_b64: String,
+}
+
+pub type SignedEnrollEnvelope = SignedEnvelope<EnrollPayload>;
+pub type SignedPolicyEnvelope = SignedEnvelope<PolicyPayload>;
+pub type SignedActionEnvelope = SignedEnvelope<ActionPayload>;
+
+impl<T: Serialize> Serialize for SignedEnvelope<T> {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let payload_val = serde_json::to_value(&self.payload).map_err(serde::ser::Error::custom)?;
+        let payload_obj = payload_val
+            .as_object()
+            .ok_or_else(|| serde::ser::Error::custom("enterprise envelope payload must be a JSON object"))?;
+
+        for reserved in RESERVED_SIG_FIELDS {
+            if payload_obj.contains_key(reserved) {
+                return Err(serde::ser::Error::custom(format!(
+                    "enterprise payload contains reserved signature field '{reserved}'"
+                )));
+            }
+        }
+
+        let mut map = serializer.serialize_map(Some(payload_obj.len() + RESERVED_SIG_FIELDS.len()))?;
+        for (k, v) in payload_obj {
+            map.serialize_entry(k, v)?;
+        }
+        map.serialize_entry("key_id", &self.key_id)?;
+        map.serialize_entry("pqc_key_id", &self.pqc_key_id)?;
+        map.serialize_entry("signature_ed25519_b64", &self.signature_ed25519_b64)?;
+        map.serialize_entry("signature_ml_dsa_87_b64", &self.signature_ml_dsa_87_b64)?;
+        map.end()
+    }
+}
+
+/// JSON value deserializer that strictly rejects duplicate object keys at any nesting depth.
+struct NoDupJsonValue(serde_json::Value);
+
+impl<'de> Deserialize<'de> for NoDupJsonValue {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ValueVisitor;
+
+        impl<'de> Visitor<'de> for ValueVisitor {
+            type Value = NoDupJsonValue;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("any valid JSON value without duplicate object keys")
+            }
+
+            fn visit_bool<E>(self, v: bool) -> std::result::Result<Self::Value, E> {
+                Ok(NoDupJsonValue(serde_json::Value::Bool(v)))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E> {
+                Ok(NoDupJsonValue(serde_json::Value::Number(v.into())))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E> {
+                Ok(NoDupJsonValue(serde_json::Value::Number(v.into())))
+            }
+
+            fn visit_f64<E: de::Error>(self, v: f64) -> std::result::Result<Self::Value, E> {
+                serde_json::Number::from_f64(v)
+                    .map(|n| NoDupJsonValue(serde_json::Value::Number(n)))
+                    .ok_or_else(|| de::Error::custom("non-finite JSON number"))
+            }
+
+            fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                Ok(NoDupJsonValue(serde_json::Value::String(v.to_owned())))
+            }
+
+            fn visit_string<E>(self, v: String) -> std::result::Result<Self::Value, E> {
+                Ok(NoDupJsonValue(serde_json::Value::String(v)))
+            }
+
+            fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(NoDupJsonValue(serde_json::Value::Null))
+            }
+
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(NoDupJsonValue(serde_json::Value::Null))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut vec = Vec::new();
+                while let Some(elem) = seq.next_element::<NoDupJsonValue>()? {
+                    vec.push(elem.0);
+                }
+                Ok(NoDupJsonValue(serde_json::Value::Array(vec)))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut out = serde_json::Map::new();
+                while let Some((k, v)) = map.next_entry::<String, NoDupJsonValue>()? {
+                    if out.contains_key(&k) {
+                        return Err(de::Error::custom(format!("duplicate JSON object key '{k}'")));
+                    }
+                    out.insert(k, v.0);
+                }
+                Ok(NoDupJsonValue(serde_json::Value::Object(out)))
+            }
+        }
+
+        deserializer.deserialize_any(ValueVisitor)
+    }
+}
+
+impl<'de, T: DeserializeOwned> Deserialize<'de> for SignedEnvelope<T> {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct EnvelopeVisitor<T>(std::marker::PhantomData<T>);
+
+        impl<'de, T: DeserializeOwned> Visitor<'de> for EnvelopeVisitor<T> {
+            type Value = SignedEnvelope<T>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a flat signed enterprise envelope JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut seen = BTreeSet::new();
+                let mut key_id: Option<String> = None;
+                let mut pqc_key_id: Option<String> = None;
+                let mut signature_ed25519_b64: Option<String> = None;
+                let mut signature_ml_dsa_87_b64: Option<String> = None;
+                let mut payload_map = serde_json::Map::new();
+
+                while let Some(key) = map.next_key::<String>()? {
+                    if !seen.insert(key.clone()) {
+                        return Err(de::Error::custom(format!("duplicate JSON field '{key}'")));
+                    }
+                    match key.as_str() {
+                        "key_id" => {
+                            key_id = Some(map.next_value::<String>()?);
+                        }
+                        "pqc_key_id" => {
+                            pqc_key_id = Some(map.next_value::<String>()?);
+                        }
+                        "signature_ed25519_b64" => {
+                            signature_ed25519_b64 = Some(map.next_value::<String>()?);
+                        }
+                        "signature_ml_dsa_87_b64" => {
+                            signature_ml_dsa_87_b64 = Some(map.next_value::<String>()?);
+                        }
+                        _ => {
+                            let val = map.next_value::<NoDupJsonValue>()?;
+                            payload_map.insert(key, val.0);
+                        }
+                    }
+                }
+
+                let key_id = key_id.ok_or_else(|| de::Error::missing_field("key_id"))?;
+                let pqc_key_id = pqc_key_id.ok_or_else(|| de::Error::missing_field("pqc_key_id"))?;
+                let signature_ed25519_b64 =
+                    signature_ed25519_b64.ok_or_else(|| de::Error::missing_field("signature_ed25519_b64"))?;
+                let signature_ml_dsa_87_b64 =
+                    signature_ml_dsa_87_b64.ok_or_else(|| de::Error::missing_field("signature_ml_dsa_87_b64"))?;
+
+                let payload: T =
+                    serde_json::from_value(serde_json::Value::Object(payload_map)).map_err(de::Error::custom)?;
+
+                Ok(SignedEnvelope {
+                    payload,
+                    key_id,
+                    pqc_key_id,
+                    signature_ed25519_b64,
+                    signature_ml_dsa_87_b64,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(EnvelopeVisitor(std::marker::PhantomData))
+    }
+}
+
+/// Union over all three supported signed enterprise envelope types.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnySignedEnvelope {
+    Enroll(SignedEnrollEnvelope),
+    Policy(SignedPolicyEnvelope),
+    Action(SignedActionEnvelope),
+}
+
+impl AnySignedEnvelope {
+    pub fn schema(&self) -> &'static str {
+        match self {
+            Self::Enroll(_) => ENROLL_SCHEMA,
+            Self::Policy(_) => POLICY_SCHEMA,
+            Self::Action(_) => ACTION_SCHEMA,
+        }
+    }
+
+    pub fn org_id(&self) -> &str {
+        match self {
+            Self::Enroll(e) => &e.payload.org_id,
+            Self::Policy(p) => &p.payload.org_id,
+            Self::Action(a) => &a.payload.org_id,
+        }
+    }
+
+    pub fn key_id(&self) -> &str {
+        match self {
+            Self::Enroll(e) => &e.key_id,
+            Self::Policy(p) => &p.key_id,
+            Self::Action(a) => &a.key_id,
+        }
+    }
+
+    pub fn pqc_key_id(&self) -> &str {
+        match self {
+            Self::Enroll(e) => &e.pqc_key_id,
+            Self::Policy(p) => &p.pqc_key_id,
+            Self::Action(a) => &a.pqc_key_id,
+        }
+    }
+
+    pub fn issued_at(&self) -> DateTime<Utc> {
+        match self {
+            Self::Enroll(e) => e.payload.issued_at,
+            Self::Policy(p) => p.payload.issued_at,
+            Self::Action(a) => a.payload.issued_at,
+        }
+    }
+
+    pub fn expires_at(&self) -> DateTime<Utc> {
+        match self {
+            Self::Enroll(e) => e.payload.expires_at,
+            Self::Policy(p) => p.payload.expires_at,
+            Self::Action(a) => a.payload.expires_at,
+        }
+    }
+}
+
+/// Options controlling anti-freeze, anti-rollback, and target-binding checks
+/// during enterprise envelope verification.
+#[derive(Debug, Clone)]
+pub struct VerifyOptions {
+    pub now: DateTime<Utc>,
+    pub allow_expired: bool,
+    pub expected_org_id: Option<String>,
+    /// Minimum accepted `epoch` (enrollment) or `policy_epoch` (policy).
+    /// Candidates strictly less than `min_epoch` are rejected.
+    pub min_epoch: Option<u64>,
+    /// Last executed `action_seq` (actions). Candidates `<= last_action_seq`
+    /// are rejected as replays.
+    pub last_action_seq: Option<u64>,
+    /// Expected `target_device_id` (actions).
+    pub expected_device_id: Option<String>,
+    /// Expected lowercase 64-hex `tpm_ek_sha256` (actions).
+    pub expected_tpm_ek_sha256: Option<String>,
+}
+
+impl VerifyOptions {
+    pub fn at(now: DateTime<Utc>) -> Self {
+        Self {
+            now,
+            allow_expired: false,
+            expected_org_id: None,
+            min_epoch: None,
+            last_action_seq: None,
+            expected_device_id: None,
+            expected_tpm_ek_sha256: None,
+        }
+    }
+}
+
+/// Serializes any enterprise payload into deterministic compact canonical JSON
+/// bytes with object keys recursively sorted in UTF-8 byte order.
+///
+/// Rejects non-integer floating-point numbers to eliminate float-formatting
+/// ambiguity across implementations.
+pub fn canonical_json_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>> {
+    let val = serde_json::to_value(value)?;
+    let mut out = Vec::with_capacity(512);
+    write_canonical_value(&mut out, &val)?;
+    Ok(out)
+}
+
+fn write_canonical_value(out: &mut Vec<u8>, value: &serde_json::Value) -> Result<()> {
+    match value {
+        serde_json::Value::Null => out.extend_from_slice(b"null"),
+        serde_json::Value::Bool(true) => out.extend_from_slice(b"true"),
+        serde_json::Value::Bool(false) => out.extend_from_slice(b"false"),
+        serde_json::Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                out.extend_from_slice(u.to_string().as_bytes());
+            } else if let Some(i) = n.as_i64() {
+                out.extend_from_slice(i.to_string().as_bytes());
+            } else {
+                return Err(OffuttError::InvalidEnvelope(
+                    "floating-point numbers are not permitted in canonical enterprise envelopes".into(),
+                ));
+            }
+        }
+        serde_json::Value::String(s) => {
+            serde_json::to_writer(&mut *out, s)?;
+        }
+        serde_json::Value::Array(items) => {
+            out.push(b'[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                write_canonical_value(out, item)?;
+            }
+            out.push(b']');
+        }
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
+            entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+            out.push(b'{');
+            for (idx, (k, v)) in entries.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                serde_json::to_writer(&mut *out, k)?;
+                out.push(b':');
+                write_canonical_value(out, v)?;
+            }
+            out.push(b'}');
+        }
+    }
+    Ok(())
+}
+
+/// Computes the exact domain-separated signing message:
+/// `T::DOMAIN_PREFIX || canonical_json_bytes(payload)`.
+pub fn envelope_signing_message<T: EnterprisePayload>(payload: &T) -> Result<Vec<u8>> {
+    let canonical = canonical_json_bytes(payload)?;
+    let mut msg = Vec::with_capacity(T::DOMAIN_PREFIX.len() + canonical.len());
+    msg.extend_from_slice(T::DOMAIN_PREFIX);
+    msg.extend_from_slice(&canonical);
+    Ok(msg)
+}
+
+/// Signs an enterprise payload with both Ed25519 and FIPS 204 ML-DSA-87 under
+/// the payload's domain separation prefix and ML-DSA-87 context.
+pub fn sign_envelope<T: EnterprisePayload>(
+    payload: &T,
+    ed_signing_key: &SigningKey,
+    mldsa_signing_key: &ml_dsa_87::PrivateKey,
+    mldsa_verifying_key: &ml_dsa_87::PublicKey,
+) -> Result<SignedEnvelope<T>> {
+    payload.validate_payload()?;
+    validate_time_bounds(payload.issued_at(), payload.expires_at(), T::MAX_TTL_SECS, None, false)?;
+
+    let signing_msg = envelope_signing_message(payload)?;
+    let key_id = ed25519_key_id(&ed_signing_key.verifying_key());
+    let pqc_key_id = mldsa87_key_id(mldsa_verifying_key);
+    let signature_ed25519_b64 = sign_ed25519_b64(ed_signing_key, &signing_msg);
+    let signature_ml_dsa_87_b64 = sign_mldsa87_b64(mldsa_signing_key, &signing_msg, T::MLDSA_CONTEXT)?;
+
+    Ok(SignedEnvelope {
+        payload: serde_json::from_value(serde_json::to_value(payload)?)?,
+        key_id,
+        pqc_key_id,
+        signature_ed25519_b64,
+        signature_ml_dsa_87_b64,
+    })
+}
+
+/// Verifies key IDs, BOTH Ed25519 and FIPS 204 ML-DSA-87 signatures, schema
+/// invariants, and anti-freeze timestamp bounds on a signed enterprise envelope.
+pub fn verify_envelope<'a, T: EnterprisePayload>(
+    envelope: &'a SignedEnvelope<T>,
+    ed_verifying_key: &VerifyingKey,
+    mldsa_verifying_key: &ml_dsa_87::PublicKey,
+    opts: &VerifyOptions,
+) -> Result<&'a T> {
+    validate_hex_exact("key_id", &envelope.key_id, 16)?;
+    validate_hex_exact("pqc_key_id", &envelope.pqc_key_id, 16)?;
+
+    let expected_key_id = ed25519_key_id(ed_verifying_key);
+    let key_matches: bool = envelope.key_id.as_bytes().ct_eq(expected_key_id.as_bytes()).into();
+    if !key_matches {
+        return Err(OffuttError::InvalidSignature(format!(
+            "envelope key_id '{}' does not match Ed25519 verifying key '{}'",
+            envelope.key_id, expected_key_id
+        )));
+    }
+
+    let expected_pqc_key_id = mldsa87_key_id(mldsa_verifying_key);
+    let pqc_key_matches: bool = envelope
+        .pqc_key_id
+        .as_bytes()
+        .ct_eq(expected_pqc_key_id.as_bytes())
+        .into();
+    if !pqc_key_matches {
+        return Err(OffuttError::InvalidSignature(format!(
+            "envelope pqc_key_id '{}' does not match ML-DSA-87 verifying key '{}'",
+            envelope.pqc_key_id, expected_pqc_key_id
+        )));
+    }
+
+    if envelope.signature_ed25519_b64.is_empty()
+        || envelope.signature_ed25519_b64.trim() != envelope.signature_ed25519_b64
+    {
+        return Err(OffuttError::InvalidSignature(
+            "missing or non-canonical Ed25519 signature".into(),
+        ));
+    }
+    if envelope.signature_ml_dsa_87_b64.is_empty()
+        || envelope.signature_ml_dsa_87_b64.trim() != envelope.signature_ml_dsa_87_b64
+    {
+        return Err(OffuttError::InvalidSignature(
+            "missing or non-canonical ML-DSA-87 signature".into(),
+        ));
+    }
+
+    envelope.payload.validate_payload()?;
+
+    let signing_msg = envelope_signing_message(&envelope.payload)?;
+    // Dual-verification invariant: BOTH Ed25519 and ML-DSA-87 MUST verify.
+    verify_ed25519_b64(ed_verifying_key, &signing_msg, &envelope.signature_ed25519_b64)?;
+    verify_mldsa87_b64(
+        mldsa_verifying_key,
+        &signing_msg,
+        T::MLDSA_CONTEXT,
+        &envelope.signature_ml_dsa_87_b64,
+    )?;
+
+    validate_time_bounds(
+        envelope.payload.issued_at(),
+        envelope.payload.expires_at(),
+        T::MAX_TTL_SECS,
+        Some(opts.now),
+        opts.allow_expired,
+    )?;
+
+    if let Some(ref expected_org) = opts.expected_org_id {
+        if envelope.payload.org_id() != expected_org {
+            return Err(OffuttError::InvalidEnvelope(format!(
+                "envelope org_id '{}' does not match expected '{expected_org}'",
+                envelope.payload.org_id()
+            )));
+        }
+    }
+
+    Ok(&envelope.payload)
+}
+
+/// Verifies a `titanium-enroll-v1` envelope including optional monotonic `epoch` check.
+pub fn verify_enroll_envelope<'a>(
+    envelope: &'a SignedEnrollEnvelope,
+    ed_verifying_key: &VerifyingKey,
+    mldsa_verifying_key: &ml_dsa_87::PublicKey,
+    opts: &VerifyOptions,
+) -> Result<&'a EnrollPayload> {
+    let payload = verify_envelope(envelope, ed_verifying_key, mldsa_verifying_key, opts)?;
+    if let Some(min_epoch) = opts.min_epoch {
+        if payload.epoch < min_epoch {
+            return Err(OffuttError::EnvelopeEpochRegression {
+                current: min_epoch,
+                candidate: payload.epoch,
+            });
+        }
+    }
+    Ok(payload)
+}
+
+/// Verifies a `titanium-policy-v1` envelope including optional monotonic `policy_epoch` check.
+pub fn verify_policy_envelope<'a>(
+    envelope: &'a SignedPolicyEnvelope,
+    ed_verifying_key: &VerifyingKey,
+    mldsa_verifying_key: &ml_dsa_87::PublicKey,
+    opts: &VerifyOptions,
+) -> Result<&'a PolicyPayload> {
+    let payload = verify_envelope(envelope, ed_verifying_key, mldsa_verifying_key, opts)?;
+    if let Some(min_epoch) = opts.min_epoch {
+        if payload.policy_epoch < min_epoch {
+            return Err(OffuttError::EnvelopeEpochRegression {
+                current: min_epoch,
+                candidate: payload.policy_epoch,
+            });
+        }
+    }
+    Ok(payload)
+}
+
+/// Verifies a `titanium-action-v1` envelope including strictly monotonic
+/// `action_seq > last_action_seq`, `target_device_id`, and `tpm_ek_sha256` checks.
+pub fn verify_action_envelope<'a>(
+    envelope: &'a SignedActionEnvelope,
+    ed_verifying_key: &VerifyingKey,
+    mldsa_verifying_key: &ml_dsa_87::PublicKey,
+    opts: &VerifyOptions,
+) -> Result<&'a ActionPayload> {
+    let payload = verify_envelope(envelope, ed_verifying_key, mldsa_verifying_key, opts)?;
+    if let Some(last_seq) = opts.last_action_seq {
+        if payload.action_seq <= last_seq {
+            return Err(OffuttError::ActionReplay {
+                last_seq,
+                candidate_seq: payload.action_seq,
+            });
+        }
+    }
+    if let Some(ref expected_dev) = opts.expected_device_id {
+        if payload.target_device_id != *expected_dev {
+            return Err(OffuttError::InvalidEnvelope(format!(
+                "action target_device_id '{}' does not match expected '{expected_dev}'",
+                payload.target_device_id
+            )));
+        }
+    }
+    if let Some(ref expected_ek) = opts.expected_tpm_ek_sha256 {
+        let matches: bool = payload.tpm_ek_sha256.as_bytes().ct_eq(expected_ek.as_bytes()).into();
+        if !matches {
+            return Err(OffuttError::InvalidEnvelope(
+                "action tpm_ek_sha256 does not match target device EK".into(),
+            ));
+        }
+    }
+    Ok(payload)
+}
+
+/// Parses an unsigned enterprise payload JSON string while strictly rejecting
+/// duplicate object keys at any nesting depth and unknown fields.
+pub fn parse_unsigned_payload<T: EnterprisePayload>(raw_json: &str) -> Result<T> {
+    let parsed: NoDupJsonValue = serde_json::from_str(raw_json)?;
+    if !parsed.0.is_object() {
+        return Err(OffuttError::InvalidEnvelope(
+            "enterprise payload JSON root must be an object".into(),
+        ));
+    }
+    Ok(serde_json::from_value(parsed.0)?)
+}
+
+/// Parses a JSON string into one of the three supported signed enterprise envelope types.
+pub fn parse_any_envelope(raw_json: &str) -> Result<AnySignedEnvelope> {
+    let parsed: NoDupJsonValue = serde_json::from_str(raw_json)?;
+    let obj = parsed
+        .0
+        .as_object()
+        .ok_or_else(|| OffuttError::InvalidEnvelope("envelope JSON root must be an object".into()))?;
+    let schema = obj
+        .get("schema")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| OffuttError::InvalidEnvelope("envelope missing string 'schema' field".into()))?;
+
+    match schema {
+        ENROLL_SCHEMA => Ok(AnySignedEnvelope::Enroll(serde_json::from_str(raw_json)?)),
+        POLICY_SCHEMA => Ok(AnySignedEnvelope::Policy(serde_json::from_str(raw_json)?)),
+        ACTION_SCHEMA => Ok(AnySignedEnvelope::Action(serde_json::from_str(raw_json)?)),
+        other => Err(OffuttError::InvalidEnvelope(format!(
+            "unsupported enterprise envelope schema '{other}'"
+        ))),
+    }
+}
+
+/// Parses and verifies any signed enterprise envelope JSON string.
+pub fn verify_any_envelope(
+    raw_json: &str,
+    ed_verifying_key: &VerifyingKey,
+    mldsa_verifying_key: &ml_dsa_87::PublicKey,
+    opts: &VerifyOptions,
+) -> Result<AnySignedEnvelope> {
+    let env = parse_any_envelope(raw_json)?;
+    match &env {
+        AnySignedEnvelope::Enroll(e) => {
+            verify_enroll_envelope(e, ed_verifying_key, mldsa_verifying_key, opts)?;
+        }
+        AnySignedEnvelope::Policy(p) => {
+            verify_policy_envelope(p, ed_verifying_key, mldsa_verifying_key, opts)?;
+        }
+        AnySignedEnvelope::Action(a) => {
+            verify_action_envelope(a, ed_verifying_key, mldsa_verifying_key, opts)?;
+        }
+    }
+    Ok(env)
+}
+
+/// Encodes a raw 32-byte Ed25519 public key as standard padded Base64.
+pub fn ed25519_pubkey_to_b64(verifying_key: &VerifyingKey) -> String {
+    BASE64.encode(verifying_key.as_bytes())
+}
+
+/// Encodes a raw 2592-byte FIPS 204 ML-DSA-87 public key as standard padded Base64.
+pub fn mldsa87_pubkey_to_b64(public_key: &ml_dsa_87::PublicKey) -> String {
+    BASE64.encode(public_key.clone().into_bytes())
+}
+
+fn validate_time_bounds(
+    issued_at: DateTime<Utc>,
+    expires_at: DateTime<Utc>,
+    max_ttl_secs: i64,
+    now: Option<DateTime<Utc>>,
+    allow_expired: bool,
+) -> Result<()> {
+    if expires_at <= issued_at {
+        return Err(OffuttError::InvalidEnvelope(
+            "expires_at must be strictly after issued_at".into(),
+        ));
+    }
+    let ttl_secs = expires_at.signed_duration_since(issued_at).num_seconds();
+    if ttl_secs <= 0 || ttl_secs > max_ttl_secs {
+        return Err(OffuttError::InvalidEnvelope(format!(
+            "envelope TTL {ttl_secs}s exceeds maximum allowed {max_ttl_secs}s"
+        )));
+    }
+    if let Some(now) = now {
+        if !allow_expired {
+            if now >= expires_at {
+                return Err(OffuttError::EnvelopeExpired {
+                    expires_at: expires_at.to_rfc3339(),
+                    now: now.to_rfc3339(),
+                });
+            }
+            let skew_secs = issued_at.signed_duration_since(now).num_seconds();
+            if skew_secs > MAX_CLOCK_SKEW_SECS {
+                return Err(OffuttError::InvalidEnvelope(format!(
+                    "issued_at is {skew_secs}s in the future (max skew {MAX_CLOCK_SKEW_SECS}s)"
+                )));
+            }
+            let remaining_secs = expires_at.signed_duration_since(now).num_seconds();
+            if remaining_secs > max_ttl_secs {
+                return Err(OffuttError::InvalidEnvelope(format!(
+                    "expires_at is {remaining_secs}s in the future (max bound {max_ttl_secs}s)"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_org_id(org_id: &str) -> Result<()> {
+    if org_id.is_empty() || org_id.len() > 128 {
+        return Err(OffuttError::InvalidEnvelope(
+            "org_id must be 1..=128 ASCII characters".into(),
+        ));
+    }
+    if org_id.starts_with('.') || org_id.ends_with('.') || org_id.contains("..") {
+        return Err(OffuttError::InvalidEnvelope(format!(
+            "org_id '{org_id}' contains invalid dot placement"
+        )));
+    }
+    if !org_id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return Err(OffuttError::InvalidEnvelope(format!(
+            "org_id '{org_id}' contains disallowed characters"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_safe_id(field: &str, val: &str) -> Result<()> {
+    if val.is_empty() || val.len() > 128 {
+        return Err(OffuttError::InvalidEnvelope(format!(
+            "{field} must be 1..=128 ASCII characters"
+        )));
+    }
+    if !val
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':'))
+    {
+        return Err(OffuttError::InvalidEnvelope(format!(
+            "{field} '{val}' contains disallowed characters"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_hex_exact(field: &str, val: &str, expected_len: usize) -> Result<()> {
+    if val.len() != expected_len || !val.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(OffuttError::InvalidEnvelope(format!(
+            "{field} must be exactly {expected_len} lowercase hex characters"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_https_url(field: &str, val: &str) -> Result<()> {
+    if !val.starts_with("https://")
+        || val.len() <= "https://".len()
+        || val.len() > 2048
+        || val.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(OffuttError::InvalidEnvelope(format!(
+            "{field} must be a valid https:// URL without whitespace or control characters"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_ldaps_url(field: &str, val: &str) -> Result<()> {
+    if !val.starts_with("ldaps://")
+        || val.len() <= "ldaps://".len()
+        || val.len() > 2048
+        || val.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(OffuttError::InvalidEnvelope(format!(
+            "{field} must be a valid ldaps:// URL (cleartext ldap:// is prohibited)"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_host_port(field: &str, val: &str) -> Result<()> {
+    if val.is_empty() || val.len() > 260 || val.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(OffuttError::InvalidEnvelope(format!(
+            "{field} must be a valid host:port without whitespace or control characters"
+        )));
+    }
+    let Some((host, port_str)) = val.rsplit_once(':') else {
+        return Err(OffuttError::InvalidEnvelope(format!("{field} must include ':port'")));
+    };
+    if host.is_empty() || port_str.parse::<u16>().ok().filter(|p| *p > 0).is_none() {
+        return Err(OffuttError::InvalidEnvelope(format!(
+            "{field} has invalid host or port '{val}'"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_no_control_chars(field: &str, val: &str, max_len: usize, require_non_empty: bool) -> Result<()> {
+    if require_non_empty && val.trim().is_empty() {
+        return Err(OffuttError::InvalidEnvelope(format!("{field} cannot be empty")));
+    }
+    if val.len() > max_len || val.chars().any(|c| c.is_control()) {
+        return Err(OffuttError::InvalidEnvelope(format!(
+            "{field} exceeds max length {max_len} or contains control characters"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_strict_release_version(val: &str) -> Result<()> {
+    if val.is_empty() || val != val.trim() {
+        return Err(OffuttError::InvalidEnvelope(format!(
+            "offutt.min_allowed_version '{val}' must be non-empty with no leading or trailing whitespace"
+        )));
+    }
+    let parts: Vec<&str> = val.split('.').collect();
+    if parts.is_empty() || parts.len() > 8 {
+        return Err(OffuttError::InvalidEnvelope(format!(
+            "offutt.min_allowed_version '{val}' must have 1..=8 dot-separated segments"
+        )));
+    }
+    for part in parts {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) || part.parse::<u64>().is_err() {
+            return Err(OffuttError::InvalidEnvelope(format!(
+                "offutt.min_allowed_version '{val}' has invalid numeric segment '{part}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_ed25519_pubkey_b64(field: &str, b64: &str) -> Result<()> {
+    let raw = BASE64
+        .decode(b64)
+        .map_err(|e| OffuttError::InvalidEnvelope(format!("{field} invalid base64: {e}")))?;
+    let arr: [u8; 32] = raw
+        .try_into()
+        .map_err(|_| OffuttError::InvalidEnvelope(format!("{field} must decode to exactly 32 raw Ed25519 bytes")))?;
+    VerifyingKey::from_bytes(&arr)
+        .map_err(|e| OffuttError::InvalidEnvelope(format!("{field} invalid Ed25519 public key: {e}")))?;
+    Ok(())
+}
+
+fn validate_mldsa87_pubkey_b64(field: &str, b64: &str) -> Result<()> {
+    let raw = BASE64
+        .decode(b64)
+        .map_err(|e| OffuttError::InvalidEnvelope(format!("{field} invalid base64: {e}")))?;
+    let arr: [u8; ml_dsa_87::PK_LEN] = raw.try_into().map_err(|_| {
+        OffuttError::InvalidEnvelope(format!(
+            "{field} must decode to exactly {} raw ML-DSA-87 bytes",
+            ml_dsa_87::PK_LEN
+        ))
+    })?;
+    ml_dsa_87::PublicKey::try_from_bytes(arr)
+        .map_err(|e| OffuttError::InvalidEnvelope(format!("{field} invalid ML-DSA-87 public key: {e}")))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration;
+    use fips204::traits::{KeyGen, Signer as MlDsaSigner};
+    use sha2::{Digest, Sha256};
+
+    const VECTOR_ED25519_SEED: [u8; 32] = [0x11u8; 32];
+    const VECTOR_MLDSA87_SEED: [u8; 32] = [0x22u8; 32];
+    const VECTOR_MLDSA87_SIGN_SEED: [u8; 32] = [0x00u8; 32];
+    const VECTOR_CA_SHA256: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const VECTOR_EK_SHA256: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    /// Run a test closure on an 8 MiB stack thread (Windows MSVC debug builds
+    /// have a 1 MiB default thread stack, which ML-DSA-87 keygen/signing exceeds).
+    fn with_large_stack<F, R>(f: F) -> R
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(f)
+            .expect("spawn test thread")
+            .join()
+            .expect("join test thread")
+    }
+
+    fn deterministic_keys() -> (SigningKey, VerifyingKey, ml_dsa_87::PublicKey, ml_dsa_87::PrivateKey) {
+        let ed_sk = SigningKey::from_bytes(&VECTOR_ED25519_SEED);
+        let ed_vk = ed_sk.verifying_key();
+        let (pqc_pk, pqc_sk) = ml_dsa_87::KG::keygen_from_seed(&VECTOR_MLDSA87_SEED);
+        (ed_sk, ed_vk, pqc_pk, pqc_sk)
+    }
+
+    fn sign_deterministic<T: EnterprisePayload>(
+        payload: &T,
+        ed_sk: &SigningKey,
+        pqc_sk: &ml_dsa_87::PrivateKey,
+        pqc_pk: &ml_dsa_87::PublicKey,
+    ) -> SignedEnvelope<T> {
+        payload.validate_payload().unwrap();
+        validate_time_bounds(payload.issued_at(), payload.expires_at(), T::MAX_TTL_SECS, None, false).unwrap();
+        let msg = envelope_signing_message(payload).unwrap();
+        let sig_ed = sign_ed25519_b64(ed_sk, &msg);
+        let sig_pqc_bytes = pqc_sk
+            .try_sign_with_seed(&VECTOR_MLDSA87_SIGN_SEED, &msg, T::MLDSA_CONTEXT)
+            .unwrap();
+        SignedEnvelope {
+            payload: serde_json::from_value(serde_json::to_value(payload).unwrap()).unwrap(),
+            key_id: ed25519_key_id(&ed_sk.verifying_key()),
+            pqc_key_id: mldsa87_key_id(pqc_pk),
+            signature_ed25519_b64: sig_ed,
+            signature_ml_dsa_87_b64: BASE64.encode(sig_pqc_bytes),
+        }
+    }
+
+    fn sample_ts(s: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+
+    fn sample_enroll_payload(ed_vk: &VerifyingKey, pqc_pk: &ml_dsa_87::PublicKey) -> EnrollPayload {
+        EnrollPayload {
+            schema: ENROLL_SCHEMA.to_string(),
+            org_id: "corp.example".to_string(),
+            org_display_name: "Example Organization".to_string(),
+            backend_mode: BackendMode::SynologyTierA,
+            issued_at: sample_ts("2026-12-20T08:00:00Z"),
+            expires_at: sample_ts("2027-01-20T08:00:00Z"),
+            epoch: 1,
+            endpoints: EnrollEndpoints {
+                policy_url: "https://fleet.nas.corp.internal/titaniumos/policies/".to_string(),
+                actions_url: Some("https://fleet.nas.corp.internal/titaniumos/actions/".to_string()),
+                offutt_mirror_url: Some("https://offutt.nas.corp.internal/".to_string()),
+                oidc_issuer: Some("https://sso.nas.corp.internal/webman/sso".to_string()),
+                oidc_client_id: Some("titaniumos-workstation".to_string()),
+                ldaps_urls: vec!["ldaps://dir.nas.corp.internal:636".to_string()],
+                ldaps_schema: Some(LdapsSchema::AdMemberof),
+                ldaps_base_dn: Some("DC=corp,DC=internal".to_string()),
+                ad_nested_groups: true,
+                syslog_tls_host: Some("log.nas.corp.internal:6514".to_string()),
+                telemetry_api_url: None,
+            },
+            trust_anchors: EnrollTrustAnchors {
+                org_ed25519_pubkey_b64: ed25519_pubkey_to_b64(ed_vk),
+                org_mldsa87_pubkey_b64: mldsa87_pubkey_to_b64(pqc_pk),
+                org_tls_ca_pem_sha256: VECTOR_CA_SHA256.to_string(),
+                offutt_ed25519_pubkey_b64: None,
+                offutt_mldsa87_pubkey_b64: None,
+            },
+            device_pin: DevicePinPolicy {
+                allow_re_enroll_same_org: true,
+                require_tpm_ek_attestation: true,
+                require_chaps_mtls: true,
+            },
+        }
+    }
+
+    fn sample_policy_payload() -> PolicyPayload {
+        let mut browser_policy = BTreeMap::new();
+        browser_policy.insert("AudioCaptureAllowed".to_string(), serde_json::json!(false));
+        browser_policy.insert("BookmarkBarEnabled".to_string(), serde_json::json!(true));
+        browser_policy.insert("ExtensionInstallAllowlist".to_string(), serde_json::json!([]));
+        browser_policy.insert("PrintingEnabled".to_string(), serde_json::json!(false));
+        browser_policy.insert("VideoCaptureAllowed".to_string(), serde_json::json!(false));
+
+        PolicyPayload {
+            schema: POLICY_SCHEMA.to_string(),
+            org_id: "corp.example".to_string(),
+            scope: "device_group:workstations".to_string(),
+            policy_epoch: 42,
+            issued_at: sample_ts("2026-12-20T08:00:00Z"),
+            expires_at: sample_ts("2026-12-27T08:00:00Z"),
+            auth: AuthPolicy {
+                session_modes_allowed: vec![
+                    SessionMode::Persistent,
+                    SessionMode::Ephemeral,
+                    SessionMode::ManagedGuest,
+                ],
+                offline_lease_ttl_hours: 168,
+                min_password_length: 14,
+                allow_pin_unlock: true,
+                pin_min_length: 6,
+                idle_lock_seconds: 300,
+                kiosk_pwa: None,
+            },
+            network_onc: NetworkOncPolicy {
+                org_ca_pem_b64: None,
+                doh_mode: DohMode::Secure,
+                doh_templates: Some("https://dns.quad9.net/dns-query".to_string()),
+                wifi_8021x: Some(Wifi8021xPolicy {
+                    ssid: "Corp-Enterprise".to_string(),
+                    eap: "EAP-TLS".to_string(),
+                    use_chaps_system_cert: true,
+                    server_ca_sha256: VECTOR_CA_SHA256.to_string(),
+                }),
+                tunnel: TunnelPolicy {
+                    mode: TunnelMode::None,
+                    warp_org: None,
+                    wireguard_endpoint: None,
+                },
+                allowed_enterprise_cidrs: vec!["10.20.0.10/32".to_string()],
+            },
+            browser_policy,
+            usbguard_allowlist_rules: vec![
+                "allow id 1050:0407 serial \"*\" name \"YubiKey\" with-interface 03:00:*".to_string(),
+            ],
+            offutt: OffuttPolicy {
+                mirror_url: Some("https://offutt.nas.corp.internal/".to_string()),
+                channel: "stable".to_string(),
+                target_version_prefix: Some("2027.01.".to_string()),
+                min_allowed_version: Some("2026.12.15.4".to_string()),
+                scatter_max_days: 3,
+                maintenance_window_utc: Some("02:00-06:00".to_string()),
+            },
+            telemetry: TelemetryPolicy {
+                tier: TelemetryTier::SecurityAudit,
+                heartbeat_interval_seconds: 900,
+                syslog_tls_enabled: true,
+            },
+        }
+    }
+
+    fn sample_action_payload() -> ActionPayload {
+        ActionPayload {
+            schema: ACTION_SCHEMA.to_string(),
+            org_id: "corp.example".to_string(),
+            action_id: "act-20261220-00019".to_string(),
+            target_device_id: "d-7f3a91c0".to_string(),
+            tpm_ek_sha256: VECTOR_EK_SHA256.to_string(),
+            action_seq: 19,
+            action: LifecycleAction::RevokeAuthLease,
+            params: ActionParams {
+                reason: Some("offboarding_ticket_418".to_string()),
+                grace_seconds: Some(0),
+            },
+            issued_at: sample_ts("2026-12-20T12:05:00Z"),
+            expires_at: sample_ts("2026-12-20T13:05:00Z"),
+        }
+    }
+
+    #[test]
+    fn canonical_json_is_sorted_compact_and_rejects_floats() {
+        let val = serde_json::json!({
+            "z": 1,
+            "a": { "d": true, "b": null, "c": [3, 2, 1] },
+            "m": "hello"
+        });
+        let bytes = canonical_json_bytes(&val).unwrap();
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            r#"{"a":{"b":null,"c":[3,2,1],"d":true},"m":"hello","z":1}"#
+        );
+
+        let with_float = serde_json::json!({ "ratio": 1.5 });
+        assert!(canonical_json_bytes(&with_float).is_err());
+    }
+
+    #[test]
+    fn enroll_policy_action_roundtrip_and_key_reordering() {
+        with_large_stack(|| {
+            let (ed_sk, ed_vk, pqc_pk, pqc_sk) = deterministic_keys();
+            let now = sample_ts("2026-12-20T12:30:00Z");
+
+            // 1. Enrollment
+            let enroll = sample_enroll_payload(&ed_vk, &pqc_pk);
+            let signed_enroll = sign_envelope(&enroll, &ed_sk, &pqc_sk, &pqc_pk).unwrap();
+            let enroll_json = serde_json::to_string_pretty(&signed_enroll).unwrap();
+            let parsed_enroll = verify_any_envelope(&enroll_json, &ed_vk, &pqc_pk, &VerifyOptions::at(now)).unwrap();
+            assert_eq!(parsed_enroll.schema(), ENROLL_SCHEMA);
+
+            // 2. Policy
+            let policy = sample_policy_payload();
+            let signed_policy = sign_envelope(&policy, &ed_sk, &pqc_sk, &pqc_pk).unwrap();
+            let policy_json = serde_json::to_string_pretty(&signed_policy).unwrap();
+            let mut opts = VerifyOptions::at(now);
+            opts.expected_org_id = Some("corp.example".into());
+            opts.min_epoch = Some(42);
+            let parsed_policy = verify_any_envelope(&policy_json, &ed_vk, &pqc_pk, &opts).unwrap();
+            assert_eq!(parsed_policy.schema(), POLICY_SCHEMA);
+
+            // 3. Action (all 5 allowed actions)
+            for action in [
+                LifecycleAction::ForceOtaCheck,
+                LifecycleAction::LockSession,
+                LifecycleAction::RevokeAuthLease,
+                LifecycleAction::RebootScheduled,
+                LifecycleAction::RemoteWipe,
+            ] {
+                let mut act = sample_action_payload();
+                act.action = action;
+                let signed = sign_envelope(&act, &ed_sk, &pqc_sk, &pqc_pk).unwrap();
+                let json = serde_json::to_string(&signed).unwrap();
+                let mut act_opts = VerifyOptions::at(now);
+                act_opts.expected_org_id = Some("corp.example".into());
+                act_opts.expected_device_id = Some("d-7f3a91c0".into());
+                act_opts.expected_tpm_ek_sha256 = Some(VECTOR_EK_SHA256.into());
+                act_opts.last_action_seq = Some(18);
+                let parsed = verify_any_envelope(&json, &ed_vk, &pqc_pk, &act_opts).unwrap();
+                assert_eq!(parsed.schema(), ACTION_SCHEMA);
+            }
+        });
+    }
+
+    #[test]
+    fn negative_security_checks_cover_all_downgrade_and_replay_vectors() {
+        with_large_stack(|| {
+            let (ed_sk, ed_vk, pqc_pk, pqc_sk) = deterministic_keys();
+            let now = sample_ts("2026-12-20T12:30:00Z");
+
+            let policy = sample_policy_payload();
+            let signed_policy = sign_deterministic(&policy, &ed_sk, &pqc_sk, &pqc_pk);
+            let action = sample_action_payload();
+            let signed_action = sign_deterministic(&action, &ed_sk, &pqc_sk, &pqc_pk);
+            let enroll = sample_enroll_payload(&ed_vk, &pqc_pk);
+            let signed_enroll = sign_deterministic(&enroll, &ed_sk, &pqc_sk, &pqc_pk);
+
+            // 1. Tampered JSON field
+            let mut tampered = signed_policy.clone();
+            tampered.payload.policy_epoch = 43;
+            assert!(verify_policy_envelope(&tampered, &ed_vk, &pqc_pk, &VerifyOptions::at(now)).is_err());
+
+            // 2. Swapped domain context: sign policy canonical bytes using ENROLL domain/context
+            let wrong_domain_msg = {
+                let c = canonical_json_bytes(&policy).unwrap();
+                let mut m = ENROLL_DOMAIN_PREFIX.to_vec();
+                m.extend_from_slice(&c);
+                m
+            };
+            let mut swapped = signed_policy.clone();
+            swapped.signature_ed25519_b64 = sign_ed25519_b64(&ed_sk, &wrong_domain_msg);
+            swapped.signature_ml_dsa_87_b64 =
+                sign_mldsa87_b64(&pqc_sk, &wrong_domain_msg, ENROLL_MLDSA_CONTEXT).unwrap();
+            assert!(verify_policy_envelope(&swapped, &ed_vk, &pqc_pk, &VerifyOptions::at(now)).is_err());
+
+            // 3. Single-signature downgrade: empty/corrupted Ed25519 or ML-DSA-87
+            let mut no_ed = signed_policy.clone();
+            no_ed.signature_ed25519_b64 = String::new();
+            assert!(verify_policy_envelope(&no_ed, &ed_vk, &pqc_pk, &VerifyOptions::at(now)).is_err());
+
+            let mut bad_ed = signed_policy.clone();
+            bad_ed.signature_ed25519_b64 = BASE64.encode([0u8; 64]);
+            assert!(verify_policy_envelope(&bad_ed, &ed_vk, &pqc_pk, &VerifyOptions::at(now)).is_err());
+
+            let mut no_pqc = signed_policy.clone();
+            no_pqc.signature_ml_dsa_87_b64 = String::new();
+            assert!(verify_policy_envelope(&no_pqc, &ed_vk, &pqc_pk, &VerifyOptions::at(now)).is_err());
+
+            let mut bad_pqc = signed_policy.clone();
+            bad_pqc.signature_ml_dsa_87_b64 = BASE64.encode([0u8; ml_dsa_87::SIG_LEN]);
+            assert!(verify_policy_envelope(&bad_pqc, &ed_vk, &pqc_pk, &VerifyOptions::at(now)).is_err());
+
+            // Missing signature field on the wire must fail parse
+            let mut val: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_str(&serde_json::to_string(&signed_policy).unwrap()).unwrap();
+            val.remove("signature_ml_dsa_87_b64");
+            let missing_pqc_json = serde_json::to_string(&val).unwrap();
+            assert!(parse_any_envelope(&missing_pqc_json).is_err());
+
+            // 4. Mismatched key_id / pqc_key_id
+            let mut bad_kid = signed_policy.clone();
+            bad_kid.key_id = "0000000000000000".into();
+            assert!(verify_policy_envelope(&bad_kid, &ed_vk, &pqc_pk, &VerifyOptions::at(now)).is_err());
+
+            let mut bad_pkid = signed_policy.clone();
+            bad_pkid.pqc_key_id = "0000000000000000".into();
+            assert!(verify_policy_envelope(&bad_pkid, &ed_vk, &pqc_pk, &VerifyOptions::at(now)).is_err());
+
+            // 5. Expired envelope (at exact boundary and past boundary)
+            assert!(matches!(
+                verify_policy_envelope(&signed_policy, &ed_vk, &pqc_pk, &VerifyOptions::at(policy.expires_at)),
+                Err(OffuttError::EnvelopeExpired { .. })
+            ));
+            let past = policy.expires_at + Duration::seconds(1);
+            assert!(matches!(
+                verify_policy_envelope(&signed_policy, &ed_vk, &pqc_pk, &VerifyOptions::at(past)),
+                Err(OffuttError::EnvelopeExpired { .. })
+            ));
+
+            // 6. Non-positive TTL and unbounded far-future expires_at
+            let mut non_pos = policy.clone();
+            non_pos.expires_at = non_pos.issued_at;
+            assert!(sign_envelope(&non_pos, &ed_sk, &pqc_sk, &pqc_pk).is_err());
+
+            let mut far_future = policy.clone();
+            far_future.expires_at = far_future.issued_at + Duration::seconds(MAX_POLICY_TTL_SECS + 1);
+            assert!(sign_envelope(&far_future, &ed_sk, &pqc_sk, &pqc_pk).is_err());
+            // Even if manually signed with an unbounded TTL, verification rejects it!
+            let forged_msg = envelope_signing_message(&far_future).unwrap();
+            let forged_env = SignedEnvelope {
+                payload: far_future,
+                key_id: ed25519_key_id(&ed_vk),
+                pqc_key_id: mldsa87_key_id(&pqc_pk),
+                signature_ed25519_b64: sign_ed25519_b64(&ed_sk, &forged_msg),
+                signature_ml_dsa_87_b64: sign_mldsa87_b64(&pqc_sk, &forged_msg, POLICY_MLDSA_CONTEXT).unwrap(),
+            };
+            assert!(verify_policy_envelope(&forged_env, &ed_vk, &pqc_pk, &VerifyOptions::at(now)).is_err());
+
+            // 7. Monotonic epoch / policy_epoch / action_seq regression
+            let mut enroll_opts = VerifyOptions::at(now);
+            enroll_opts.min_epoch = Some(2);
+            assert!(matches!(
+                verify_enroll_envelope(&signed_enroll, &ed_vk, &pqc_pk, &enroll_opts),
+                Err(OffuttError::EnvelopeEpochRegression {
+                    current: 2,
+                    candidate: 1
+                })
+            ));
+
+            let mut policy_opts = VerifyOptions::at(now);
+            policy_opts.min_epoch = Some(43);
+            assert!(matches!(
+                verify_policy_envelope(&signed_policy, &ed_vk, &pqc_pk, &policy_opts),
+                Err(OffuttError::EnvelopeEpochRegression {
+                    current: 43,
+                    candidate: 42
+                })
+            ));
+
+            // Action seq MUST be strictly greater (same seq = replay!)
+            let mut act_opts = VerifyOptions::at(now);
+            act_opts.last_action_seq = Some(19);
+            assert!(matches!(
+                verify_action_envelope(&signed_action, &ed_vk, &pqc_pk, &act_opts),
+                Err(OffuttError::ActionReplay {
+                    last_seq: 19,
+                    candidate_seq: 19
+                })
+            ));
+
+            // 8. Forbidden/unknown action and arbitrary shell payload params rejected at parse time
+            let bad_action_json = serde_json::to_string(&signed_action)
+                .unwrap()
+                .replace("REVOKE_AUTH_LEASE", "EXEC_SHELL");
+            assert!(parse_any_envelope(&bad_action_json).is_err());
+
+            let shell_param_json = serde_json::to_string(&signed_action)
+                .unwrap()
+                .replace(r#""grace_seconds":0"#, r#""grace_seconds":0,"shell":"id""#);
+            assert!(parse_any_envelope(&shell_param_json).is_err());
+
+            // 9. Duplicate JSON key smuggling rejected at parse time
+            let dup_json = r#"{"schema":"titanium-action-v1","org_id":"good","org_id":"evil"}"#;
+            assert!(parse_any_envelope(dup_json).is_err());
+
+            // 10. Cleartext ldap:// rejected in enrollment
+            let mut bad_ldap = enroll.clone();
+            bad_ldap.endpoints.ldaps_urls = vec!["ldap://dir.corp.internal:389".into()];
+            assert!(sign_envelope(&bad_ldap, &ed_sk, &pqc_sk, &pqc_pk).is_err());
+
+            // 11. Wrong device_id / wrong TPM EK rejected on action verify
+            let mut wrong_dev = VerifyOptions::at(now);
+            wrong_dev.expected_device_id = Some("d-other".into());
+            assert!(verify_action_envelope(&signed_action, &ed_vk, &pqc_pk, &wrong_dev).is_err());
+
+            let mut wrong_ek = VerifyOptions::at(now);
+            wrong_ek.expected_tpm_ek_sha256 =
+                Some("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc".into());
+            assert!(verify_action_envelope(&signed_action, &ed_vk, &pqc_pk, &wrong_ek).is_err());
+
+            // 12. Hybrid Offutt trust-anchor pairing: one-sided override rejected, paired accepted
+            let mut ed_only_override = enroll.clone();
+            ed_only_override.trust_anchors.offutt_ed25519_pubkey_b64 = Some(ed25519_pubkey_to_b64(&ed_vk));
+            ed_only_override.trust_anchors.offutt_mldsa87_pubkey_b64 = None;
+            assert!(sign_envelope(&ed_only_override, &ed_sk, &pqc_sk, &pqc_pk).is_err());
+
+            let mut pqc_only_override = enroll.clone();
+            pqc_only_override.trust_anchors.offutt_ed25519_pubkey_b64 = None;
+            pqc_only_override.trust_anchors.offutt_mldsa87_pubkey_b64 = Some(mldsa87_pubkey_to_b64(&pqc_pk));
+            assert!(sign_envelope(&pqc_only_override, &ed_sk, &pqc_sk, &pqc_pk).is_err());
+
+            let mut paired_override = enroll.clone();
+            paired_override.trust_anchors.offutt_ed25519_pubkey_b64 = Some(ed25519_pubkey_to_b64(&ed_vk));
+            paired_override.trust_anchors.offutt_mldsa87_pubkey_b64 = Some(mldsa87_pubkey_to_b64(&pqc_pk));
+            assert!(sign_envelope(&paired_override, &ed_sk, &pqc_sk, &pqc_pk).is_ok());
+
+            // 13. Strict offutt.min_allowed_version rejects whitespace, leading '+', empty, >8 segments
+            for bad_ver in [
+                "",
+                " 2026.12.15.4",
+                "2026.12.15.4 ",
+                "+2026.12.15.4",
+                "2026.+12.15.4",
+                "2026..15.4",
+                "1.2.3.4.5.6.7.8.9",
+                "2026.12.15-alpha",
+                "999999999999999999999999999.1.0",
+            ] {
+                let mut bad_pol = policy.clone();
+                bad_pol.offutt.min_allowed_version = Some(bad_ver.into());
+                assert!(
+                    bad_pol.validate_payload().is_err(),
+                    "expected min_allowed_version '{bad_ver}' to be rejected"
+                );
+            }
+            for good_ver in ["1", "16093.44.0", "2026.12.15.4", "1.2.3.4.5.6.7.8"] {
+                let mut ok_pol = policy.clone();
+                ok_pol.offutt.min_allowed_version = Some(good_ver.into());
+                assert!(
+                    ok_pol.validate_payload().is_ok(),
+                    "expected min_allowed_version '{good_ver}' to be accepted"
+                );
+            }
+
+            // 14. parse_unsigned_payload rejects duplicate keys at top level and nested objects
+            let raw_policy = serde_json::to_string(&policy).unwrap();
+            assert!(parse_unsigned_payload::<PolicyPayload>(&raw_policy).is_ok());
+            let dup_nested = raw_policy.replace(
+                r#""PrintingEnabled":false"#,
+                r#""PrintingEnabled":false,"PrintingEnabled":true"#,
+            );
+            assert!(parse_unsigned_payload::<PolicyPayload>(&dup_nested).is_err());
+            let raw_enroll = serde_json::to_string(&enroll).unwrap();
+            assert!(parse_unsigned_payload::<EnrollPayload>(&raw_enroll).is_ok());
+            let dup_top = raw_enroll.replace(
+                r#""org_id":"corp.example""#,
+                r#""org_id":"corp.example","org_id":"evil.example""#,
+            );
+            assert!(parse_unsigned_payload::<EnrollPayload>(&dup_top).is_err());
+        });
+    }
+
+    #[test]
+    fn cross_crate_deterministic_vectors_pin() {
+        with_large_stack(|| {
+            let (ed_sk, ed_vk, pqc_pk, pqc_sk) = deterministic_keys();
+            let now = sample_ts("2026-12-20T12:30:00Z");
+
+            let enroll = sample_enroll_payload(&ed_vk, &pqc_pk);
+            let policy = sample_policy_payload();
+            let action = sample_action_payload();
+
+            let signed_enroll = sign_deterministic(&enroll, &ed_sk, &pqc_sk, &pqc_pk);
+            let signed_policy = sign_deterministic(&policy, &ed_sk, &pqc_sk, &pqc_pk);
+            let signed_action = sign_deterministic(&action, &ed_sk, &pqc_sk, &pqc_pk);
+
+            // Re-parse from wire JSON and verify all 3 cleanly
+            let enroll_json = serde_json::to_string(&signed_enroll).unwrap();
+            let policy_json = serde_json::to_string(&signed_policy).unwrap();
+            let action_json = serde_json::to_string(&signed_action).unwrap();
+
+            assert!(verify_any_envelope(&enroll_json, &ed_vk, &pqc_pk, &VerifyOptions::at(now)).is_ok());
+            assert!(verify_any_envelope(&policy_json, &ed_vk, &pqc_pk, &VerifyOptions::at(now)).is_ok());
+            assert!(verify_any_envelope(&action_json, &ed_vk, &pqc_pk, &VerifyOptions::at(now)).is_ok());
+
+            let enroll_canon = canonical_json_bytes(&enroll).unwrap();
+            let policy_canon = canonical_json_bytes(&policy).unwrap();
+            let action_canon = canonical_json_bytes(&action).unwrap();
+            let enroll_msg = envelope_signing_message(&enroll).unwrap();
+            let policy_msg = envelope_signing_message(&policy).unwrap();
+            let action_msg = envelope_signing_message(&action).unwrap();
+
+            assert_eq!(
+                hex::encode(ed_vk.as_bytes()),
+                "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737"
+            );
+            assert_eq!(ed25519_key_id(&ed_vk), "10ba682c8ad13513");
+            assert_eq!(
+                hex::encode(Sha256::digest(pqc_pk.clone().into_bytes())),
+                "80d5337fba46deb2112b8e3b3ea453e446bfcd311f4bf2bb79fdeb2aff45165d"
+            );
+            assert_eq!(mldsa87_key_id(&pqc_pk), "80d5337fba46deb2");
+
+            assert_eq!(
+                hex::encode(Sha256::digest(&enroll_canon)),
+                "c9978ad40a422246b7a372807fc1a0abd18fa2fcd90882c2aeb3e0e4520bf5ec"
+            );
+            assert_eq!(
+                hex::encode(Sha256::digest(&enroll_msg)),
+                "c41dbf14535de0e713db53bd4cf625465352fa384ae5b014cd5cd9f8c7adcd4f"
+            );
+            assert_eq!(
+                signed_enroll.signature_ed25519_b64,
+                "4H4GeAuS+BVhBJtY0Z0eAZwd1fTYQIuGcpc6553daJOIkOkfnyFYwLTk2+Fyvf+n6dAwplCZvLNZQ9/BMdyEDw=="
+            );
+            assert_eq!(
+                hex::encode(Sha256::digest(
+                    BASE64.decode(&signed_enroll.signature_ml_dsa_87_b64).unwrap()
+                )),
+                "fb77c5a34a24b10f40ce1c6043e1585f76223cdb92b5d3bfe6a0058e178b4184"
+            );
+
+            assert_eq!(
+                hex::encode(Sha256::digest(&policy_canon)),
+                "514870b01f665f34a6c4d314a7bbb855317ff66212d98af74be3cf0002f6f804"
+            );
+            assert_eq!(
+                hex::encode(Sha256::digest(&policy_msg)),
+                "92d8f5413f4f1071b75a68fac0e194d9d1de4a1de94c47e3bba3a14fbf5553df"
+            );
+            assert_eq!(
+                signed_policy.signature_ed25519_b64,
+                "BcuAzF/3fgruq30suK224smIOu7jgafZg/MIdmw0CQk6oCwrUcXP5O7KkygECk75BGFo9eQCURX0q2CONq01BQ=="
+            );
+            assert_eq!(
+                hex::encode(Sha256::digest(
+                    BASE64.decode(&signed_policy.signature_ml_dsa_87_b64).unwrap()
+                )),
+                "d5c1bbea8d2eed1e00f8c2b3bb6cfbc46deeee17cffd089e381894f1f5276e9f"
+            );
+
+            assert_eq!(
+                hex::encode(Sha256::digest(&action_canon)),
+                "66c693ac80b8fa15cfab25f3259106c0d355b6e59dbaab1552c26f8b455a2294"
+            );
+            assert_eq!(
+                hex::encode(Sha256::digest(&action_msg)),
+                "5207d6072500713556d0e0c182b6d5af6215e9e6c4c3ff964a2d6ece3ef7ecdf"
+            );
+            assert_eq!(
+                signed_action.signature_ed25519_b64,
+                "0V04cdqIJ7l/j2ypwbcd4LoBJu0KDbuYEkLigsoyAyrJfwyOuMQa5fJIfvwZiL9hItWhJYpFOLwa9N/TfI/uCw=="
+            );
+            assert_eq!(
+                hex::encode(Sha256::digest(
+                    BASE64.decode(&signed_action.signature_ml_dsa_87_b64).unwrap()
+                )),
+                "128a9d2c355666eecc58c4c57933805f50808526c67ea95b5e07265971760577"
+            );
+        });
+    }
+}
