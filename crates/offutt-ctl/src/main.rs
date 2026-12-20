@@ -208,8 +208,28 @@ struct SignedPayloadSummary {
     payload_signature_ml_dsa_87: String,
 }
 
+/// Stack size for CLI command execution.
+///
+/// FIPS 204 ML-DSA-87 key generation and signing allocate large lattice
+/// matrices on the stack; in unoptimized debug builds this exceeds the
+/// default 1 MiB main-thread stack on Windows MSVC.
+const WORKER_STACK_SIZE: usize = 8 * 1024 * 1024;
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    let handle = std::thread::Builder::new()
+        .name("offutt-ctl".to_string())
+        .stack_size(WORKER_STACK_SIZE)
+        .spawn(move || run(cli))
+        .context("failed to spawn offutt-ctl worker thread")?;
+
+    match handle.join() {
+        Ok(res) => res,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Commands::Keygen { out_dir, rsa_bits } => cmd_keygen(&out_dir, rsa_bits),
         Commands::InitCatalog {
