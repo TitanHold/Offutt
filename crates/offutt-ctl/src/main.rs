@@ -24,8 +24,8 @@ use offutt_core::crypto::{
     sign_bound_payload_ed25519, sign_bound_payload_mldsa87, verify_bound_payload_ed25519, verify_bound_payload_mldsa87,
 };
 use offutt_core::enterprise::{
-    sign_envelope, verify_any_envelope, ActionParams, ActionPayload, AnySignedEnvelope, EnrollPayload, LifecycleAction,
-    PolicyPayload, VerifyOptions, ACTION_SCHEMA,
+    parse_unsigned_payload, sign_envelope, verify_any_envelope, ActionParams, ActionPayload, AnySignedEnvelope,
+    EnrollPayload, LifecycleAction, PolicyPayload, VerifyOptions, ACTION_SCHEMA,
 };
 use offutt_core::{validate_payload_filename, ReleaseVersion};
 use rsa::pkcs8::{EncodePublicKey, LineEnding};
@@ -1206,7 +1206,7 @@ fn cmd_sign_enroll(
 ) -> Result<()> {
     let raw =
         fs::read_to_string(input).with_context(|| format!("failed to read enrollment JSON '{}'", input.display()))?;
-    let mut payload: EnrollPayload = serde_json::from_str(&raw)?;
+    let mut payload: EnrollPayload = parse_unsigned_payload(&raw)?;
     if let Some(ep) = epoch {
         payload.epoch = ep;
     }
@@ -1239,7 +1239,7 @@ fn cmd_sign_policy(
     ttl_hours: Option<i64>,
 ) -> Result<()> {
     let raw = fs::read_to_string(input).with_context(|| format!("failed to read policy JSON '{}'", input.display()))?;
-    let mut payload: PolicyPayload = serde_json::from_str(&raw)?;
+    let mut payload: PolicyPayload = parse_unsigned_payload(&raw)?;
     if let Some(ep) = epoch {
         payload.policy_epoch = ep;
     }

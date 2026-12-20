@@ -451,4 +451,41 @@ fn enterprise_cli_roundtrip_and_negative_security_paths() {
         s(&pub_only),
         "--allow-expired",
     ]);
+
+    // 6. Duplicate JSON keys in unsigned input are rejected by sign-enroll and sign-policy
+    let dup_enroll_in = root.join("enroll.dup.json");
+    let dup_enroll_raw = serde_json::to_string_pretty(&enroll_json).unwrap().replace(
+        "\"org_id\": \"corp.example\",",
+        "\"org_id\": \"corp.example\",\n  \"org_id\": \"evil.example\",",
+    );
+    fs::write(&dup_enroll_in, dup_enroll_raw).unwrap();
+    assert!(!run(&[
+        "sign-enroll",
+        "--in",
+        s(&dup_enroll_in),
+        "--out",
+        s(&root.join("enroll.dup.signed.json")),
+        "--keys",
+        s(&keys),
+    ])
+    .status
+    .success());
+
+    let dup_policy_in = root.join("policy.dup.json");
+    let dup_policy_raw = serde_json::to_string_pretty(&policy_json).unwrap().replace(
+        "\"PrintingEnabled\": false,",
+        "\"PrintingEnabled\": false,\n    \"PrintingEnabled\": true,",
+    );
+    fs::write(&dup_policy_in, dup_policy_raw).unwrap();
+    assert!(!run(&[
+        "sign-policy",
+        "--in",
+        s(&dup_policy_in),
+        "--out",
+        s(&root.join("policy.dup.signed.json")),
+        "--keys",
+        s(&keys),
+    ])
+    .status
+    .success());
 }

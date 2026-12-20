@@ -21,7 +21,6 @@ use crate::crypto::{
     ed25519_key_id, mldsa87_key_id, sign_ed25519_b64, sign_mldsa87_b64, verify_ed25519_b64, verify_mldsa87_b64,
 };
 use crate::error::{OffuttError, Result};
-use crate::version::ReleaseVersion;
 
 pub const ENROLL_SCHEMA: &str = "titanium-enroll-v1";
 pub const ENROLL_DOMAIN_PREFIX: &[u8] = b"titanium-enroll-v1:";
@@ -459,6 +458,13 @@ impl EnterprisePayload for EnrollPayload {
             &self.trust_anchors.org_tls_ca_pem_sha256,
             64,
         )?;
+        if self.trust_anchors.offutt_ed25519_pubkey_b64.is_some()
+            != self.trust_anchors.offutt_mldsa87_pubkey_b64.is_some()
+        {
+            return Err(OffuttError::InvalidEnvelope(
+                "trust_anchors.offutt_ed25519_pubkey_b64 and trust_anchors.offutt_mldsa87_pubkey_b64 must either both be present or both be null".into(),
+            ));
+        }
         if let Some(ref pk) = self.trust_anchors.offutt_ed25519_pubkey_b64 {
             validate_ed25519_pubkey_b64("trust_anchors.offutt_ed25519_pubkey_b64", pk)?;
         }
@@ -537,7 +543,7 @@ impl EnterprisePayload for PolicyPayload {
             )));
         }
         if let Some(ref min_ver) = self.offutt.min_allowed_version {
-            ReleaseVersion::parse(min_ver)?;
+            validate_strict_release_version(min_ver)?;
         }
         for rule in &self.usbguard_allowlist_rules {
             validate_no_control_chars("usbguard_allowlist_rules", rule, 512, true)?;
@@ -1139,6 +1145,18 @@ pub fn verify_action_envelope<'a>(
     Ok(payload)
 }
 
+/// Parses an unsigned enterprise payload JSON string while strictly rejecting
+/// duplicate object keys at any nesting depth and unknown fields.
+pub fn parse_unsigned_payload<T: EnterprisePayload>(raw_json: &str) -> Result<T> {
+    let parsed: NoDupJsonValue = serde_json::from_str(raw_json)?;
+    if !parsed.0.is_object() {
+        return Err(OffuttError::InvalidEnvelope(
+            "enterprise payload JSON root must be an object".into(),
+        ));
+    }
+    Ok(serde_json::from_value(parsed.0)?)
+}
+
 /// Parses a JSON string into one of the three supported signed enterprise envelope types.
 pub fn parse_any_envelope(raw_json: &str) -> Result<AnySignedEnvelope> {
     let parsed: NoDupJsonValue = serde_json::from_str(raw_json)?;
@@ -1335,6 +1353,28 @@ fn validate_no_control_chars(field: &str, val: &str, max_len: usize, require_non
         return Err(OffuttError::InvalidEnvelope(format!(
             "{field} exceeds max length {max_len} or contains control characters"
         )));
+    }
+    Ok(())
+}
+
+fn validate_strict_release_version(val: &str) -> Result<()> {
+    if val.is_empty() || val != val.trim() {
+        return Err(OffuttError::InvalidEnvelope(format!(
+            "offutt.min_allowed_version '{val}' must be non-empty with no leading or trailing whitespace"
+        )));
+    }
+    let parts: Vec<&str> = val.split('.').collect();
+    if parts.is_empty() || parts.len() > 8 {
+        return Err(OffuttError::InvalidEnvelope(format!(
+            "offutt.min_allowed_version '{val}' must have 1..=8 dot-separated segments"
+        )));
+    }
+    for part in parts {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) || part.parse::<u64>().is_err() {
+            return Err(OffuttError::InvalidEnvelope(format!(
+                "offutt.min_allowed_version '{val}' has invalid numeric segment '{part}'"
+            )));
+        }
     }
     Ok(())
 }
@@ -1765,6 +1805,66 @@ mod tests {
             wrong_ek.expected_tpm_ek_sha256 =
                 Some("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc".into());
             assert!(verify_action_envelope(&signed_action, &ed_vk, &pqc_pk, &wrong_ek).is_err());
+
+            // 12. Hybrid Offutt trust-anchor pairing: one-sided override rejected, paired accepted
+            let mut ed_only_override = enroll.clone();
+            ed_only_override.trust_anchors.offutt_ed25519_pubkey_b64 = Some(ed25519_pubkey_to_b64(&ed_vk));
+            ed_only_override.trust_anchors.offutt_mldsa87_pubkey_b64 = None;
+            assert!(sign_envelope(&ed_only_override, &ed_sk, &pqc_sk, &pqc_pk).is_err());
+
+            let mut pqc_only_override = enroll.clone();
+            pqc_only_override.trust_anchors.offutt_ed25519_pubkey_b64 = None;
+            pqc_only_override.trust_anchors.offutt_mldsa87_pubkey_b64 = Some(mldsa87_pubkey_to_b64(&pqc_pk));
+            assert!(sign_envelope(&pqc_only_override, &ed_sk, &pqc_sk, &pqc_pk).is_err());
+
+            let mut paired_override = enroll.clone();
+            paired_override.trust_anchors.offutt_ed25519_pubkey_b64 = Some(ed25519_pubkey_to_b64(&ed_vk));
+            paired_override.trust_anchors.offutt_mldsa87_pubkey_b64 = Some(mldsa87_pubkey_to_b64(&pqc_pk));
+            assert!(sign_envelope(&paired_override, &ed_sk, &pqc_sk, &pqc_pk).is_ok());
+
+            // 13. Strict offutt.min_allowed_version rejects whitespace, leading '+', empty, >8 segments
+            for bad_ver in [
+                "",
+                " 2026.12.15.4",
+                "2026.12.15.4 ",
+                "+2026.12.15.4",
+                "2026.+12.15.4",
+                "2026..15.4",
+                "1.2.3.4.5.6.7.8.9",
+                "2026.12.15-alpha",
+                "999999999999999999999999999.1.0",
+            ] {
+                let mut bad_pol = policy.clone();
+                bad_pol.offutt.min_allowed_version = Some(bad_ver.into());
+                assert!(
+                    bad_pol.validate_payload().is_err(),
+                    "expected min_allowed_version '{bad_ver}' to be rejected"
+                );
+            }
+            for good_ver in ["1", "16093.44.0", "2026.12.15.4", "1.2.3.4.5.6.7.8"] {
+                let mut ok_pol = policy.clone();
+                ok_pol.offutt.min_allowed_version = Some(good_ver.into());
+                assert!(
+                    ok_pol.validate_payload().is_ok(),
+                    "expected min_allowed_version '{good_ver}' to be accepted"
+                );
+            }
+
+            // 14. parse_unsigned_payload rejects duplicate keys at top level and nested objects
+            let raw_policy = serde_json::to_string(&policy).unwrap();
+            assert!(parse_unsigned_payload::<PolicyPayload>(&raw_policy).is_ok());
+            let dup_nested = raw_policy.replace(
+                r#""PrintingEnabled":false"#,
+                r#""PrintingEnabled":false,"PrintingEnabled":true"#,
+            );
+            assert!(parse_unsigned_payload::<PolicyPayload>(&dup_nested).is_err());
+            let raw_enroll = serde_json::to_string(&enroll).unwrap();
+            assert!(parse_unsigned_payload::<EnrollPayload>(&raw_enroll).is_ok());
+            let dup_top = raw_enroll.replace(
+                r#""org_id":"corp.example""#,
+                r#""org_id":"corp.example","org_id":"evil.example""#,
+            );
+            assert!(parse_unsigned_payload::<EnrollPayload>(&dup_top).is_err());
         });
     }
 
