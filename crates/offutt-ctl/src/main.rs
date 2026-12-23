@@ -771,18 +771,21 @@ fn cmd_publish(args: PublishArgs) -> Result<()> {
         }
     }
 
-    if let Some(ref storage_dir) = args.storage_dir {
-        fs::create_dir_all(storage_dir)?;
-        let dest = storage_dir.join(&filename);
-        copy_atomic(&args.file, &dest)?;
-    }
-
     let expires_at = checked_expiry(now, args.ttl_hours)?;
     catalog.epoch = catalog.epoch.checked_add(1).context("catalog epoch overflow")?;
     catalog.generated_at = now;
     catalog.expires_at = expires_at;
 
     let updated_envelope = sign_catalog(&catalog, &ed_key, &pqc_sk, &pqc_pk)?;
+
+    // Copy the payload into storage only after catalog validation and signing
+    // succeed so a failed publish never leaves orphaned artifacts behind.
+    if let Some(ref storage_dir) = args.storage_dir {
+        fs::create_dir_all(storage_dir)?;
+        let dest = storage_dir.join(&filename);
+        copy_atomic(&args.file, &dest)?;
+    }
+
     write_json_atomic(&args.catalog, &updated_envelope)?;
 
     println!(

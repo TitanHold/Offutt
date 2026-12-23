@@ -13,6 +13,7 @@ use rsa::pkcs8::LineEnding;
 use rsa::traits::PublicKeyParts;
 use rsa::{Pkcs1v15Sign, PrivateKey as RsaPrivateKey, PublicKey as RsaPublicKey};
 use sha2::{Digest, Sha256, Sha512};
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use crate::error::{OffuttError, Result};
@@ -151,6 +152,19 @@ pub fn load_mldsa87_public_key(path: &Path) -> Result<ml_dsa_87::PublicKey> {
 pub fn mldsa87_key_id(public_key: &ml_dsa_87::PublicKey) -> String {
     let digest = Sha256::digest(public_key.clone().into_bytes());
     hex::encode(&digest[..8])
+}
+
+/// Verifies that `public_key` is the exact public key corresponding to `private_key`.
+pub fn verify_mldsa87_keypair(private_key: &ml_dsa_87::PrivateKey, public_key: &ml_dsa_87::PublicKey) -> Result<()> {
+    let derived = private_key.get_public_key().into_bytes();
+    let provided = public_key.clone().into_bytes();
+    let matches: bool = derived.ct_eq(&provided).into();
+    if !matches {
+        return Err(OffuttError::Crypto(
+            "ML-DSA-87 public key does not match private signing key".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub fn sign_mldsa87_b64(private_key: &ml_dsa_87::PrivateKey, data: &[u8], context: &[u8]) -> Result<String> {

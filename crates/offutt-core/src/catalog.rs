@@ -10,7 +10,7 @@ use subtle::ConstantTimeEq;
 
 use crate::crypto::{
     ed25519_key_id, freshness_message, mldsa87_key_id, sign_ed25519_b64, sign_mldsa87_b64, verify_ed25519_b64,
-    verify_mldsa87_b64, CATALOG_MLDSA_CONTEXT, FRESHNESS_MLDSA_CONTEXT,
+    verify_mldsa87_b64, verify_mldsa87_keypair, CATALOG_MLDSA_CONTEXT, FRESHNESS_MLDSA_CONTEXT,
 };
 use crate::error::{OffuttError, Result};
 use crate::storage::validate_payload_filename;
@@ -321,6 +321,7 @@ pub fn sign_catalog(
     mldsa_verifying_key: &ml_dsa_87::PublicKey,
 ) -> Result<SignedCatalogEnvelope> {
     catalog.validate()?;
+    verify_mldsa87_keypair(mldsa_signing_key, mldsa_verifying_key)?;
     let catalog_json = serde_json::to_string_pretty(catalog)?;
     let signature_ed25519 = sign_ed25519_b64(ed_signing_key, catalog_json.as_bytes());
     let key_id = ed25519_key_id(&ed_signing_key.verifying_key());
@@ -711,5 +712,26 @@ mod tests {
         cat_c.epoch = 6;
         let env_c = sign_catalog(&cat_c, &ed_sk, &pqc_sk, &pqc_pk).unwrap();
         assert!(validate_catalog_progression(&env_a, 5, &env_c, 6).is_ok());
+    }
+
+    #[test]
+    fn sign_catalog_rejects_mismatched_mldsa87_keypair() {
+        let (ed_sk, _ed_vk) = generate_ed25519_keypair();
+        let (_pqc_pk_a, pqc_sk_a) = generate_mldsa87_keypair().unwrap();
+        let (pqc_pk_b, _pqc_sk_b) = generate_mldsa87_keypair().unwrap();
+        let now = Utc::now();
+        let cat = Catalog::empty(
+            DEFAULT_APP_ID.to_string(),
+            DEFAULT_BOARD.to_string(),
+            "PUBLIC_KEY_PLACEHOLDER".to_string(),
+            now,
+            now + Duration::hours(24),
+        );
+
+        let err = sign_catalog(&cat, &ed_sk, &pqc_sk_a, &pqc_pk_b).unwrap_err();
+        assert!(
+            matches!(err, OffuttError::Crypto(_)),
+            "expected OffuttError::Crypto for mismatched ML-DSA-87 keypair, got {err:?}"
+        );
     }
 }

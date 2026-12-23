@@ -129,6 +129,14 @@ fn keygen_publish_verify_roundtrip_and_failure_paths() {
     fs::write(&raw, b"not a CrAU payload").unwrap();
     assert!(!publish(&raw, &[]).status.success());
 
+    // A publish that fails catalog validation (latest_version < min_allowed_version)
+    // must not leave an orphaned payload file in --storage-dir.
+    assert!(!publish(&payload, &["--min-version", "2099.01.01.0"]).status.success());
+    assert!(
+        !storage.join(&payload_name).exists(),
+        "failed publish must not copy payload into storage_dir"
+    );
+
     // Happy path: metadata size is derived from the CrAU header (24 + 100).
     let out = publish(&payload, &[]);
     assert!(
