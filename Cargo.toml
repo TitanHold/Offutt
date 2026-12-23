@@ -9,7 +9,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-license = "MIT"
+license = "Apache-2.0"
 authors = ["Andrew D. Paolucci"]
 repository = "https://github.com/TitanHold/Offutt"
 
@@ -20,7 +20,7 @@ base64 = "0.23"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 ed25519-dalek = { version = "3", features = ["rand_core", "pkcs8", "pem"] }
-fips204 = "0.5.1"
+fips204 = "0.5.2"
 hex = "0.4"
 hmac = "0.13"
 http-body-util = "0.1"

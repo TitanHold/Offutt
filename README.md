@@ -22,4 +22,4 @@ See [docs/PROTOCOL.md](docs/PROTOCOL.md) for the Omaha v3 & catalog trust chain 
 
 ## License
 
-MIT License — see [LICENSE](LICENSE).
+Apache-2.0 — see [LICENSE](LICENSE).
