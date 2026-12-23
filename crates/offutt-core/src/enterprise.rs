@@ -19,6 +19,7 @@ use subtle::ConstantTimeEq;
 use crate::catalog::CANONICAL_CHANNELS;
 use crate::crypto::{
     ed25519_key_id, mldsa87_key_id, sign_ed25519_b64, sign_mldsa87_b64, verify_ed25519_b64, verify_mldsa87_b64,
+    verify_mldsa87_keypair,
 };
 use crate::error::{OffuttError, Result};
 
@@ -973,17 +974,27 @@ pub fn sign_envelope<T: EnterprisePayload>(
     mldsa_signing_key: &ml_dsa_87::PrivateKey,
     mldsa_verifying_key: &ml_dsa_87::PublicKey,
 ) -> Result<SignedEnvelope<T>> {
-    payload.validate_payload()?;
-    validate_time_bounds(payload.issued_at(), payload.expires_at(), T::MAX_TTL_SECS, None, false)?;
+    verify_mldsa87_keypair(mldsa_signing_key, mldsa_verifying_key)?;
+    // Canonicalize through serde first so whole-second RFC 3339 timestamp
+    // truncation is applied before TTL and payload invariant checks.
+    let normalized: T = serde_json::from_value(serde_json::to_value(payload)?)?;
+    normalized.validate_payload()?;
+    validate_time_bounds(
+        normalized.issued_at(),
+        normalized.expires_at(),
+        T::MAX_TTL_SECS,
+        None,
+        false,
+    )?;
 
-    let signing_msg = envelope_signing_message(payload)?;
+    let signing_msg = envelope_signing_message(&normalized)?;
     let key_id = ed25519_key_id(&ed_signing_key.verifying_key());
     let pqc_key_id = mldsa87_key_id(mldsa_verifying_key);
     let signature_ed25519_b64 = sign_ed25519_b64(ed_signing_key, &signing_msg);
     let signature_ml_dsa_87_b64 = sign_mldsa87_b64(mldsa_signing_key, &signing_msg, T::MLDSA_CONTEXT)?;
 
     Ok(SignedEnvelope {
-        payload: serde_json::from_value(serde_json::to_value(payload)?)?,
+        payload: normalized,
         key_id,
         pqc_key_id,
         signature_ed25519_b64,
@@ -1965,6 +1976,54 @@ mod tests {
                 )),
                 "128a9d2c355666eecc58c4c57933805f50808526c67ea95b5e07265971760577"
             );
+        });
+    }
+
+    #[test]
+    fn sign_envelope_rejects_mismatched_mldsa87_keypair() {
+        with_large_stack(|| {
+            let (ed_sk, _ed_vk, _pqc_pk, pqc_sk) = deterministic_keys();
+            let (other_pqc_pk, _other_pqc_sk) = ml_dsa_87::KG::keygen_from_seed(&[0x33u8; 32]);
+            let action = sample_action_payload();
+
+            let err = sign_envelope(&action, &ed_sk, &pqc_sk, &other_pqc_pk).unwrap_err();
+            assert!(
+                matches!(err, OffuttError::Crypto(_)),
+                "expected OffuttError::Crypto for mismatched ML-DSA-87 keypair, got {err:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn sign_envelope_validates_ttl_after_whole_second_truncation() {
+        with_large_stack(|| {
+            let (ed_sk, ed_vk, pqc_pk, pqc_sk) = deterministic_keys();
+
+            // Subsecond input whose raw difference is 604800.1s (num_seconds == MAX_ACTION_TTL_SECS)
+            // but whose truncated RFC 3339 whole-second TTL is 604801s (> MAX_ACTION_TTL_SECS)
+            // must be rejected at signing time rather than emitting an unverifiable envelope.
+            let mut boundary = sample_action_payload();
+            boundary.issued_at = sample_ts("2026-12-20T08:00:00Z") + Duration::milliseconds(900);
+            boundary.expires_at = sample_ts("2026-12-20T08:00:00Z") + Duration::seconds(MAX_ACTION_TTL_SECS + 1);
+            assert!(
+                sign_envelope(&boundary, &ed_sk, &pqc_sk, &pqc_pk).is_err(),
+                "expected sign_envelope to reject post-truncation TTL overflow"
+            );
+
+            // Subsecond input whose truncated whole-second TTL is 1s must sign and verify cleanly.
+            let mut one_sec = sample_action_payload();
+            one_sec.issued_at = sample_ts("2026-12-20T08:00:00Z") + Duration::milliseconds(900);
+            one_sec.expires_at = sample_ts("2026-12-20T08:00:01Z") + Duration::milliseconds(100);
+            let signed = sign_envelope(&one_sec, &ed_sk, &pqc_sk, &pqc_pk).unwrap();
+            let verified = verify_action_envelope(
+                &signed,
+                &ed_vk,
+                &pqc_pk,
+                &VerifyOptions::at(sample_ts("2026-12-20T08:00:00Z")),
+            )
+            .unwrap();
+            assert_eq!(verified.issued_at, sample_ts("2026-12-20T08:00:00Z"));
+            assert_eq!(verified.expires_at, sample_ts("2026-12-20T08:00:01Z"));
         });
     }
 }
