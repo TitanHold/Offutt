@@ -24,7 +24,7 @@ fips204 = "0.5.2"
 hex = "0.4"
 hmac = "0.13"
 http-body-util = "0.1"
-quick-xml = "0.42"
+quick-xml = "0.43"
 rand = "0.10"
 rsa = { version = "0.10", features = ["pkcs1v15"] }
 serde = { version = "1", features = ["derive"] }
