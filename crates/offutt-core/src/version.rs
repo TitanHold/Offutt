@@ -9,6 +9,13 @@ use crate::error::OffuttError;
 
 /// Represents a TitaniumOS (`YYYY.MM.DD.RR`) or upstream ChromiumOS (`MAJOR.MINOR.PATCH`)
 /// dotted numeric release version.
+///
+/// Canonical grammar shared with TitaniumOS `update_engine` (`ParseOffuttVersion` in
+/// `patches/chromiumos/0002-update-engine-offutt-pinning.patch`):
+/// - Trimmed of leading/trailing ASCII whitespace before splitting on `.`
+/// - 1 to 8 dot-separated segments
+/// - Each segment is non-empty, ASCII digits (`0-9`) only, and fits in unsigned 64-bit integer
+/// - Equality/ordering strips trailing zero segments (e.g. `2026.12.05` == `2026.12.05.0`)
 #[derive(Debug, Clone)]
 pub struct ReleaseVersion {
     raw: String,
@@ -51,6 +58,11 @@ impl ReleaseVersion {
 
     pub fn segments(&self) -> &[u64] {
         &self.segments
+    }
+
+    /// Returns the canonical normalized segment vector with trailing zeroes stripped.
+    pub fn canonical_key(&self) -> Vec<u64> {
+        self.normalized_segments().to_vec()
     }
 
     fn normalized_segments(&self) -> &[u64] {
@@ -150,5 +162,57 @@ mod tests {
         assert!(ReleaseVersion::parse("2026..05").is_err());
         assert!(ReleaseVersion::parse("2026.12.05-beta").is_err());
         assert!(ReleaseVersion::parse(".1.2").is_err());
+    }
+
+    /// Shared golden vectors mirrored in TitaniumOS `tests/fuzz/fuzz_offutt_pqc.cc`
+    /// to keep `offutt-core::ReleaseVersion` and `update_engine::ParseOffuttVersion` locked.
+    #[test]
+    fn shared_cross_repo_version_vectors() {
+        let valid = [
+            "1",
+            "16093.44.0",
+            "2026.12.05",
+            "2026.12.05.0",
+            " 2026.12.05.1 ",
+            "2026.12.05.0.1",
+            "1.2.3.4.5.6.7.8",
+            "18446744073709551615.0.0.0",
+            "0.0.0.0",
+        ];
+        for v in valid {
+            assert!(ReleaseVersion::parse(v).is_ok(), "expected valid version '{v}'");
+        }
+
+        let invalid = [
+            "",
+            "   ",
+            ".1.2",
+            "1.2.",
+            "2026..05",
+            "2026.12.-1.0",
+            "2026.12.+1.0",
+            "2026.12.05-beta",
+            "1.2.3.4.5.6.7.8.9",
+            "18446744073709551616.0.0.0",
+            "2026.12. 5.0",
+        ];
+        for v in invalid {
+            assert!(ReleaseVersion::parse(v).is_err(), "expected invalid version '{v}'");
+        }
+
+        assert_eq!(
+            ReleaseVersion::parse("2026.12.05").unwrap(),
+            ReleaseVersion::parse("2026.12.05.0").unwrap()
+        );
+        assert_eq!(
+            ReleaseVersion::parse("2026.12.05.0").unwrap().canonical_key(),
+            vec![2026, 12, 5]
+        );
+        assert_eq!(
+            ReleaseVersion::parse("0.0.0.0").unwrap().canonical_key(),
+            Vec::<u64>::new()
+        );
+        assert!(ReleaseVersion::parse("2026.12.9.9").unwrap() < ReleaseVersion::parse("2026.12.10.0").unwrap());
+        assert!(ReleaseVersion::parse("2026.12.05.0").unwrap() < ReleaseVersion::parse("16913.0.0").unwrap());
     }
 }

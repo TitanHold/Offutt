@@ -214,7 +214,12 @@ pub fn presign_s3_get_url(
             "S3/R2 endpoint URL must not embed credentials (userinfo '@')".into(),
         ));
     }
-    let host = raw_host.to_ascii_lowercase();
+    let host_lower = raw_host.to_ascii_lowercase();
+    let host = if scheme == "https" {
+        strip_default_port(&host_lower, "443")
+    } else {
+        strip_default_port(&host_lower, "80")
+    };
     if host.is_empty() {
         return Err(OffuttError::Storage("empty host in S3/R2 endpoint".into()));
     }
@@ -272,6 +277,23 @@ pub fn presign_s3_get_url(
     Ok(format!(
         "{scheme}://{host}{canonical_uri}?{canonical_query}&X-Amz-Signature={signature}"
     ))
+}
+
+fn strip_default_port(host_lower: &str, default_port: &str) -> String {
+    if let Some(after_bracket) = host_lower.strip_prefix('[') {
+        if let Some((v6, port_part)) = after_bracket.split_once("]:") {
+            if port_part == default_port {
+                return format!("[{v6}]");
+            }
+        }
+        return host_lower.to_string();
+    }
+    if let Some((h, port_part)) = host_lower.rsplit_once(':') {
+        if port_part == default_port && !h.contains(':') {
+            return h.to_string();
+        }
+    }
+    host_lower.to_string()
 }
 
 fn hmac_sha256(key: &[u8], data: &[u8]) -> Result<Vec<u8>> {
@@ -355,6 +377,48 @@ mod tests {
         )
         .unwrap();
         assert_eq!(mixed, url);
+
+        // Default ports (:443 for https, :80 for http) must be stripped from canonical host header
+        let https_443 = presign_s3_get_url(
+            "https://example-account.r2.cloudflarestorage.com:443",
+            "titaniumos-updates",
+            "auto",
+            "stable/titaniumos-2026.12.05.0-full.bin",
+            "AKIAEXAMPLE",
+            &test_secret,
+            900,
+            now,
+        )
+        .unwrap();
+        assert_eq!(https_443, url);
+
+        let http_no_port = presign_s3_get_url(
+            "http://minio.example.com",
+            "updates",
+            "auto",
+            "a.bin",
+            "AKIAEXAMPLE",
+            &test_secret,
+            900,
+            now,
+        )
+        .unwrap();
+        let http_80 = presign_s3_get_url(
+            "http://minio.example.com:80",
+            "updates",
+            "auto",
+            "a.bin",
+            "AKIAEXAMPLE",
+            &test_secret,
+            900,
+            now,
+        )
+        .unwrap();
+        assert_eq!(http_80, http_no_port);
+        assert!(!http_80.contains(":80/"));
+
+        assert_eq!(strip_default_port("[::1]:443", "443"), "[::1]");
+        assert_eq!(strip_default_port("[::1]:9000", "443"), "[::1]:9000");
 
         // Endpoint path prefix is preserved & signed; userinfo and non-http(s) schemes are rejected
         let prefixed = presign_s3_get_url(

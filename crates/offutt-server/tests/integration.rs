@@ -340,6 +340,7 @@ async fn expired_catalog_returns_503() {
     assert_eq!(latest_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
 
     let cat_resp = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method("GET")
@@ -350,6 +351,27 @@ async fn expired_catalog_returns_503() {
         .await
         .unwrap();
     assert_eq!(cat_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let payload_resp = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/payloads/titaniumos-2026.12.05.0-full.bin")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(payload_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        payload_resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "no-store"
+    );
 }
 
 #[tokio::test]
@@ -403,6 +425,53 @@ async fn metrics_bearer_token_blocks_unauthenticated_requests_when_configured() 
 }
 
 #[tokio::test]
+async fn metrics_without_token_allows_loopback_only() {
+    use axum::extract::ConnectInfo;
+    use std::net::SocketAddr;
+
+    let fixture = build_fixture(false);
+    let app = build_router(fixture.app_state.clone());
+
+    // Missing ConnectInfo fails closed (401)
+    let unknown_peer = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unknown_peer.status(), StatusCode::UNAUTHORIZED);
+
+    // Non-loopback peer is rejected (401)
+    let mut remote_req = Request::builder()
+        .method("GET")
+        .uri("/metrics")
+        .body(Body::empty())
+        .unwrap();
+    remote_req
+        .extensions_mut()
+        .insert(ConnectInfo::<SocketAddr>("203.0.113.10:54321".parse().unwrap()));
+    let remote_resp = app.clone().oneshot(remote_req).await.unwrap();
+    assert_eq!(remote_resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Loopback peer is allowed (200)
+    let mut local_req = Request::builder()
+        .method("GET")
+        .uri("/metrics")
+        .body(Body::empty())
+        .unwrap();
+    local_req
+        .extensions_mut()
+        .insert(ConnectInfo::<SocketAddr>("127.0.0.1:54321".parse().unwrap()));
+    let local_resp = app.oneshot(local_req).await.unwrap();
+    assert_eq!(local_resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
 async fn payload_range_serving_json_apis_and_traversal_blocking() {
     let fixture = build_fixture(false);
     let app = build_router(fixture.app_state.clone());
@@ -430,9 +499,94 @@ async fn payload_range_serving_json_apis_and_traversal_blocking() {
             .unwrap(),
         "public, max-age=31536000, immutable"
     );
-    assert!(range_resp.headers().get(header::ETAG).is_some());
+    let etag = range_resp
+        .headers()
+        .get(header::ETAG)
+        .expect("etag present")
+        .to_str()
+        .unwrap()
+        .to_string();
     let slice = range_resp.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(slice.as_ref(), b"CrAU\x00\x02\x00\x00");
+
+    // Matching If-Range serves 206 Partial Content
+    let if_range_hit = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/payloads/titaniumos-2026.12.05.0-full.bin")
+                .header(header::RANGE, "bytes=0-3")
+                .header(header::IF_RANGE, &etag)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(if_range_hit.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        if_range_hit.into_body().collect().await.unwrap().to_bytes().as_ref(),
+        b"CrAU"
+    );
+
+    // Mismatched If-Range falls back to 200 OK full body
+    let if_range_miss = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/payloads/titaniumos-2026.12.05.0-full.bin")
+                .header(header::RANGE, "bytes=0-3")
+                .header(header::IF_RANGE, "\"0000\"")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(if_range_miss.status(), StatusCode::OK);
+    assert!(if_range_miss.into_body().collect().await.unwrap().to_bytes().len() > 8);
+
+    // Signed '+' in Range header must be rejected (RFC 9110 DIGIT ABNF)
+    let plus_range = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/payloads/titaniumos-2026.12.05.0-full.bin")
+                .header(header::RANGE, "bytes=+0-+7")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(plus_range.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
+    // Truncated local file on disk must return 503 with Cache-Control: no-store
+    let trunc_fixture = build_fixture(false);
+    let StorageBackend::LocalFs { ref root_dir, .. } = trunc_fixture.app_state.storage else {
+        panic!("expected LocalFs storage");
+    };
+    fs::write(root_dir.join("titaniumos-2026.12.05.0-full.bin"), b"SHORT").unwrap();
+    let trunc_resp = build_router(trunc_fixture.app_state.clone())
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/payloads/titaniumos-2026.12.05.0-full.bin")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(trunc_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        trunc_resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "no-store"
+    );
 
     // Traversal / unsafe filename
     let bad_resp = app

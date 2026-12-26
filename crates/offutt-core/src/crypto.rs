@@ -350,7 +350,7 @@ pub fn crau_metadata_size(path: &Path) -> Result<Option<u64>> {
     let meta = header_size
         .checked_add(manifest_size)
         .ok_or_else(|| OffuttError::Crypto("CrAU manifest size overflows metadata size".into()))?;
-    let file_len = fs::metadata(path)?.len();
+    let file_len = f.metadata()?.len();
     if meta > file_len {
         return Err(OffuttError::Crypto(format!(
             "CrAU metadata size {meta} exceeds payload length {file_len}"
