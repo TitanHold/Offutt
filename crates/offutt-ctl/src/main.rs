@@ -11,7 +11,7 @@ use chrono::{DateTime, Duration, Utc};
 use clap::{Parser, Subcommand, ValueEnum};
 use offutt_core::catalog::{
     normalize_channel_name, sign_catalog, verify_and_decode_with_options, Catalog, ChannelState, PayloadArtifact,
-    ReleaseEntry, SignedCatalogEnvelope, DEFAULT_APP_ID, DEFAULT_BOARD,
+    ReleaseEntry, SignedCatalogEnvelope, DEFAULT_APP_ID, DEFAULT_BOARD, MAX_CATALOG_TTL_HOURS,
 };
 use offutt_core::crypto::{
     crau_metadata_size, ed25519_key_id, generate_ed25519_keypair, generate_mldsa87_keypair, generate_rsa_keypair,
@@ -557,6 +557,9 @@ fn cmd_keygen(out_dir: &Path, rsa_bits: usize) -> Result<()> {
 fn checked_expiry(now: chrono::DateTime<Utc>, ttl_hours: i64) -> Result<chrono::DateTime<Utc>> {
     if ttl_hours <= 0 {
         bail!("--ttl-hours must be positive");
+    }
+    if ttl_hours > MAX_CATALOG_TTL_HOURS {
+        bail!("--ttl-hours ({ttl_hours}) exceeds maximum allowed {MAX_CATALOG_TTL_HOURS}");
     }
     let ttl = Duration::try_hours(ttl_hours).context("--ttl-hours overflows duration range")?;
     now.checked_add_signed(ttl)

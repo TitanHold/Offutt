@@ -1,12 +1,13 @@
 use std::collections::BTreeMap;
 use std::io::SeekFrom;
+use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 
 use axum::body::{Body, Bytes};
-use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, State};
 use axum::http::header::{
     ACCEPT_RANGES, AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_SECURITY_POLICY, CONTENT_TYPE,
-    ETAG, LOCATION, RANGE, REFERRER_POLICY, RETRY_AFTER, STRICT_TRANSPORT_SECURITY, WWW_AUTHENTICATE,
+    ETAG, IF_RANGE, LOCATION, RANGE, REFERRER_POLICY, RETRY_AFTER, STRICT_TRANSPORT_SECURITY, WWW_AUTHENTICATE,
     X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
@@ -318,10 +319,23 @@ async fn handle_payload_download(
         return (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: err.to_string() })).into_response();
     }
 
-    let artifact_sha256_hex = {
+    let (artifact_sha256_hex, artifact_size) = {
+        let now = Utc::now();
         let loaded = state.catalog.read().await;
+        if state.enforce_catalog_expiry && now > loaded.catalog.expires_at {
+            return finish_response(
+                Response::builder()
+                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                    .header(RETRY_AFTER, "300")
+                    .header(CACHE_CONTROL, "no-store")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"error":"signed catalog expired; refusing to serve potentially frozen metadata"}"#,
+                    )),
+            );
+        }
         match find_payload_in_catalog(&loaded.catalog, &filename) {
-            Some(artifact) => artifact.sha256_hex.clone(),
+            Some(artifact) => (artifact.sha256_hex.clone(), artifact.size),
             None => {
                 return (
                     StatusCode::NOT_FOUND,
@@ -375,35 +389,54 @@ async fn handle_payload_download(
                 }
             };
 
-            let etag = format!("\"{artifact_sha256_hex}\"");
-
-            if let Some(range_header) = headers.get(RANGE) {
-                let Ok(range_str) = range_header.to_str() else {
-                    return range_not_satisfiable(total_len);
-                };
-                let Some((start, end)) = parse_byte_range(range_str, total_len) else {
-                    return range_not_satisfiable(total_len);
-                };
-
-                if file.seek(SeekFrom::Start(start)).await.is_err() {
-                    return (StatusCode::INTERNAL_SERVER_ERROR, "failed to seek payload file").into_response();
-                }
-
-                let slice_len = end - start + 1;
-                let limited = file.take(slice_len);
-                let stream = ReaderStream::new(limited);
-
+            if total_len != artifact_size {
                 return finish_response(
                     Response::builder()
-                        .status(StatusCode::PARTIAL_CONTENT)
-                        .header(CONTENT_TYPE, "application/octet-stream")
-                        .header(ACCEPT_RANGES, "bytes")
-                        .header(CONTENT_LENGTH, slice_len.to_string())
-                        .header(CONTENT_RANGE, format!("bytes {start}-{end}/{total_len}"))
-                        .header(ETAG, etag)
-                        .header(CACHE_CONTROL, "public, max-age=31536000, immutable")
-                        .body(Body::from_stream(stream)),
+                        .status(StatusCode::SERVICE_UNAVAILABLE)
+                        .header(CACHE_CONTROL, "no-store")
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            r#"{"error":"payload file size does not match signed catalog metadata"}"#,
+                        )),
                 );
+            }
+
+            let etag = format!("\"{artifact_sha256_hex}\"");
+
+            let if_range_matches = match headers.get(IF_RANGE) {
+                None => true,
+                Some(val) => val.to_str().ok().map(str::trim) == Some(etag.as_str()),
+            };
+
+            if if_range_matches {
+                if let Some(range_header) = headers.get(RANGE) {
+                    let Ok(range_str) = range_header.to_str() else {
+                        return range_not_satisfiable(total_len);
+                    };
+                    let Some((start, end)) = parse_byte_range(range_str, total_len) else {
+                        return range_not_satisfiable(total_len);
+                    };
+
+                    if file.seek(SeekFrom::Start(start)).await.is_err() {
+                        return (StatusCode::INTERNAL_SERVER_ERROR, "failed to seek payload file").into_response();
+                    }
+
+                    let slice_len = end - start + 1;
+                    let limited = file.take(slice_len);
+                    let stream = ReaderStream::new(limited);
+
+                    return finish_response(
+                        Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .header(CONTENT_TYPE, "application/octet-stream")
+                            .header(ACCEPT_RANGES, "bytes")
+                            .header(CONTENT_LENGTH, slice_len.to_string())
+                            .header(CONTENT_RANGE, format!("bytes {start}-{end}/{total_len}"))
+                            .header(ETAG, etag)
+                            .header(CACHE_CONTROL, "public, max-age=31536000, immutable")
+                            .body(Body::from_stream(stream)),
+                    );
+                }
             }
 
             let stream = ReaderStream::new(file);
@@ -471,6 +504,9 @@ fn parse_byte_range(header: &str, total_len: u64) -> Option<(u64, u64)> {
 
     if start_str.is_empty() {
         // Suffix byte range: bytes=-N
+        if end_str.is_empty() || !end_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
         let suffix: u64 = end_str.parse().ok()?;
         if suffix == 0 {
             return None;
@@ -479,6 +515,9 @@ fn parse_byte_range(header: &str, total_len: u64) -> Option<(u64, u64)> {
         return Some((start, total_len - 1));
     }
 
+    if !start_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     let start: u64 = start_str.parse().ok()?;
     if start >= total_len {
         return None;
@@ -487,6 +526,9 @@ fn parse_byte_range(header: &str, total_len: u64) -> Option<(u64, u64)> {
     let end = if end_str.is_empty() {
         total_len - 1
     } else {
+        if !end_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
         let parsed_end: u64 = end_str.parse().ok()?;
         if parsed_end < start {
             return None;
@@ -533,7 +575,11 @@ fn verify_metrics_bearer(headers: &HeaderMap, expected: &str) -> bool {
     bool::from(expected_hash.ct_eq(&candidate_hash))
 }
 
-async fn handle_metrics(State(state): State<AppState>, headers: HeaderMap) -> Response {
+async fn handle_metrics(
+    State(state): State<AppState>,
+    peer: Option<axum::extract::Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+) -> Response {
     if let Some(ref expected_token) = state.metrics_bearer_token {
         if !verify_metrics_bearer(&headers, expected_token) {
             return finish_response(
@@ -542,6 +588,19 @@ async fn handle_metrics(State(state): State<AppState>, headers: HeaderMap) -> Re
                     .header(WWW_AUTHENTICATE, "Bearer realm=\"offutt-metrics\"")
                     .header(CACHE_CONTROL, "no-store")
                     .body(Body::from("Bearer authentication required for /metrics")),
+            );
+        }
+    } else {
+        let is_loopback = peer.is_some_and(|axum::extract::Extension(ci)| ci.0.ip().is_loopback());
+        if !is_loopback {
+            return finish_response(
+                Response::builder()
+                    .status(StatusCode::UNAUTHORIZED)
+                    .header(WWW_AUTHENTICATE, "Bearer realm=\"offutt-metrics\"")
+                    .header(CACHE_CONTROL, "no-store")
+                    .body(Body::from(
+                        "metrics_bearer_token required for non-loopback /metrics access",
+                    )),
             );
         }
     }

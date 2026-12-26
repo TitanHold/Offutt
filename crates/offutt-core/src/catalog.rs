@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -22,6 +22,9 @@ pub const CATALOG_SCHEMA_VERSION: u32 = 3;
 pub const DEFAULT_APP_ID: &str = "{717A4105-A3D6-46E2-9E41-717A41050001}";
 pub const DEFAULT_BOARD: &str = "amd64-titanium";
 pub const CANONICAL_CHANNELS: [&str; 4] = ["stable", "beta", "alpha", "canary"];
+/// Maximum allowed TTL for signed Omaha catalogs (30 days), matching enterprise policy bundles.
+pub const MAX_CATALOG_TTL_HOURS: i64 = 30 * 24;
+pub const MAX_CATALOG_TTL_SECS: i64 = MAX_CATALOG_TTL_HOURS * 3600;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Catalog {
@@ -146,6 +149,14 @@ impl Catalog {
                 "expires_at must be strictly after generated_at".into(),
             ));
         }
+        let ttl = self.expires_at.signed_duration_since(self.generated_at);
+        if ttl.num_seconds() > MAX_CATALOG_TTL_SECS
+            || (ttl.num_seconds() == MAX_CATALOG_TTL_SECS && ttl.subsec_nanos() > 0)
+        {
+            return Err(OffuttError::InvalidCatalog(format!(
+                "catalog TTL exceeds maximum allowed {MAX_CATALOG_TTL_HOURS} hours"
+            )));
+        }
 
         for (channel_key, channel) in &self.channels {
             if let Some(ref latest) = channel.latest_version {
@@ -167,8 +178,14 @@ impl Catalog {
                     }
                 }
             }
+            let mut seen_release_keys: BTreeSet<Vec<u64>> = BTreeSet::new();
             for (ver_key, entry) in &channel.releases {
                 let target_ver = ReleaseVersion::parse(ver_key)?;
+                if !seen_release_keys.insert(target_ver.canonical_key()) {
+                    return Err(OffuttError::InvalidCatalog(format!(
+                        "channel '{channel_key}' contains duplicate equivalent release version '{ver_key}'"
+                    )));
+                }
                 if ver_key != &entry.version {
                     return Err(OffuttError::InvalidCatalog(format!(
                         "release key '{ver_key}' mismatches entry.version '{}'",
@@ -182,8 +199,14 @@ impl Catalog {
                     )));
                 }
                 validate_payload_artifact(&entry.full_payload, false, None)?;
+                let mut seen_delta_keys: BTreeSet<Vec<u64>> = BTreeSet::new();
                 for (src_ver_key, delta) in &entry.delta_payloads {
                     let src_ver = ReleaseVersion::parse(src_ver_key)?;
+                    if !seen_delta_keys.insert(src_ver.canonical_key()) {
+                        return Err(OffuttError::InvalidCatalog(format!(
+                            "release '{ver_key}' contains duplicate equivalent delta source version '{src_ver_key}'"
+                        )));
+                    }
                     if src_ver >= target_ver {
                         return Err(OffuttError::InvalidCatalog(format!(
                             "delta source version '{src_ver_key}' must be strictly less than target version '{ver_key}'"
@@ -732,6 +755,103 @@ mod tests {
         assert!(
             matches!(err, OffuttError::Crypto(_)),
             "expected OffuttError::Crypto for mismatched ML-DSA-87 keypair, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn catalog_validate_enforces_ttl_cap_and_rejects_duplicate_normalized_versions() {
+        let now = Utc::now();
+        let sha256_bytes = [0xAAu8; 32];
+        let sha512_bytes = [0xBBu8; 64];
+        let make_artifact = |filename: &str, is_delta: bool, src: Option<&str>| PayloadArtifact {
+            filename: filename.into(),
+            size: 1024,
+            sha256_b64: BASE64.encode(sha256_bytes),
+            sha256_hex: hex::encode(sha256_bytes),
+            sha512_b64: BASE64.encode(sha512_bytes),
+            sha512_hex: hex::encode(sha512_bytes),
+            metadata_size: 16,
+            metadata_signature_rsa: BASE64.encode([0x11u8; 512]),
+            payload_signature_ed25519: BASE64.encode([0x22u8; 64]),
+            payload_signature_ml_dsa_87: BASE64.encode([0x33u8; ml_dsa_87::SIG_LEN]),
+            is_delta,
+            source_version: src.map(str::to_string),
+        };
+
+        let too_long = Catalog::empty(
+            DEFAULT_APP_ID.to_string(),
+            DEFAULT_BOARD.to_string(),
+            "PEM".to_string(),
+            now,
+            now + Duration::hours(MAX_CATALOG_TTL_HOURS + 1),
+        );
+        assert!(too_long.validate().is_err(), "TTL exceeding max cap must be rejected");
+
+        let at_cap = Catalog::empty(
+            DEFAULT_APP_ID.to_string(),
+            DEFAULT_BOARD.to_string(),
+            "PEM".to_string(),
+            now,
+            now + Duration::hours(MAX_CATALOG_TTL_HOURS),
+        );
+        assert!(at_cap.validate().is_ok());
+
+        let mut dup_rel = at_cap.clone();
+        let ch = dup_rel.channels.get_mut("stable").unwrap();
+        ch.releases.insert(
+            "2026.12.05".into(),
+            ReleaseEntry {
+                version: "2026.12.05".into(),
+                published_at: now,
+                rollout_percentage: 100,
+                max_days_to_scatter: 1,
+                deadline: None,
+                full_payload: make_artifact("a.bin", false, None),
+                delta_payloads: BTreeMap::new(),
+                release_notes_url: None,
+            },
+        );
+        ch.releases.insert(
+            "2026.12.05.0".into(),
+            ReleaseEntry {
+                version: "2026.12.05.0".into(),
+                published_at: now,
+                rollout_percentage: 100,
+                max_days_to_scatter: 1,
+                deadline: None,
+                full_payload: make_artifact("b.bin", false, None),
+                delta_payloads: BTreeMap::new(),
+                release_notes_url: None,
+            },
+        );
+        assert!(
+            dup_rel.validate().is_err(),
+            "duplicate equivalent release keys must be rejected"
+        );
+
+        let mut dup_delta = at_cap;
+        let mut deltas = BTreeMap::new();
+        deltas.insert("2026.12.04".into(), make_artifact("d1.bin", true, Some("2026.12.04")));
+        deltas.insert(
+            "2026.12.04.0".into(),
+            make_artifact("d2.bin", true, Some("2026.12.04.0")),
+        );
+        dup_delta.channels.get_mut("stable").unwrap().releases.insert(
+            "2026.12.05.0".into(),
+            ReleaseEntry {
+                version: "2026.12.05.0".into(),
+                published_at: now,
+                rollout_percentage: 100,
+                max_days_to_scatter: 1,
+                deadline: None,
+                full_payload: make_artifact("full.bin", false, None),
+                delta_payloads: deltas,
+                release_notes_url: None,
+            },
+        );
+        assert!(
+            dup_delta.validate().is_err(),
+            "duplicate equivalent delta source keys must be rejected"
         );
     }
 }

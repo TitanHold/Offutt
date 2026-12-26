@@ -1,7 +1,8 @@
 # Example configuration for Offutt (TitaniumOS Omaha v3 Update Server)
 
 [server]
-bind_addr = "0.0.0.0:8080"
+# Default to loopback; set OFFUTT_BIND_ADDR=0.0.0.0:8080 explicitly in containers behind a reverse proxy.
+bind_addr = "127.0.0.1:8080"
 public_base_url = "https://offutt.ca"
 
 [catalog]
@@ -29,5 +30,6 @@ local_dir = "/var/lib/offutt/payloads"
 [security]
 max_omaha_body_bytes = 65536
 enforce_catalog_expiry = true
-# Optional Bearer token required for GET /metrics (or set OFFUTT_METRICS_BEARER_TOKEN)
+# Bearer token required for non-loopback GET /metrics (or set OFFUTT_METRICS_BEARER_TOKEN).
+# When unset, /metrics is restricted to loopback clients only.
 # metrics_bearer_token = "replace-with-random-secret"

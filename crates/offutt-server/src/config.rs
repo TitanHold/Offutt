@@ -108,7 +108,7 @@ impl Default for SecuritySection {
 }
 
 fn default_bind_addr() -> String {
-    "0.0.0.0:8080".to_string()
+    "127.0.0.1:8080".to_string()
 }
 
 fn default_public_base_url() -> String {
@@ -270,5 +270,11 @@ mod tests {
         let empty_dbg = format!("{empty_security:?}");
         assert!(!empty_dbg.contains("<redacted>"));
         assert!(empty_dbg.contains("metrics_bearer_token: None"));
+    }
+
+    #[test]
+    fn default_bind_addr_is_loopback() {
+        let server = ServerSection::default();
+        assert_eq!(server.bind_addr, "127.0.0.1:8080");
     }
 }
