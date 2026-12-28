@@ -5,7 +5,7 @@ use std::path::Path;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use ed25519_dalek::pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePrivateKey, EncodePublicKey};
-use ed25519_dalek::{Signature as Ed25519Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature as Ed25519Signature, Signer, SigningKey, VerifyingKey};
 use fips204::ml_dsa_87;
 use fips204::traits::{SerDes, Signer as MlDsaSigner, Verifier as MlDsaVerifier};
 use rsa::pkcs1::{DecodeRsaPrivateKey, DecodeRsaPublicKey};
@@ -95,7 +95,7 @@ pub fn verify_ed25519_b64(verifying_key: &VerifyingKey, data: &[u8], signature_b
     let sig = Ed25519Signature::from_slice(&raw)
         .map_err(|e| OffuttError::InvalidSignature(format!("invalid Ed25519 signature: {e}")))?;
     verifying_key
-        .verify(data, &sig)
+        .verify_strict(data, &sig)
         .map_err(|e| OffuttError::InvalidSignature(format!("Ed25519 verification failed: {e}")))
 }
 
@@ -590,31 +590,63 @@ fn decode_armored_pem(pem: &str, begin: &str, end: &str) -> Result<Zeroizing<Vec
 }
 
 fn write_secret_file(path: &Path, contents: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| OffuttError::Crypto(format!("invalid secret file path '{}'", path.display())))?;
+    let nonce = hex::encode(rand_bytes_16());
+    let tmp_path = parent.join(format!(".{file_name}.{nonce}.tmp"));
     #[cfg(unix)]
     {
         use std::fs::OpenOptions;
         use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::OpenOptionsExt;
         let mut f = OpenOptions::new()
-            .create(true)
             .write(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o600)
-            .open(path)?;
-        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        f.write_all(contents)?;
-        f.sync_all()?;
+            .open(&tmp_path)?;
+        if let Err(err) = f.write_all(contents).and_then(|()| f.sync_all()) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
+        drop(f);
+        if let Err(err) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
+        if let Ok(dir_f) = fs::File::open(parent) {
+            let _ = dir_f.sync_all();
+        }
     }
     #[cfg(not(unix))]
     {
-        fs::write(path, contents)?;
+        use std::fs::OpenOptions;
+        use std::io::Write;
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp_path)?;
+        if let Err(err) = f.write_all(contents).and_then(|()| f.sync_all()) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
+        drop(f);
+        if let Err(err) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
     }
     Ok(())
+}
+
+fn rand_bytes_16() -> [u8; 16] {
+    use rand::Rng;
+    let mut b = [0u8; 16];
+    rand::rng().fill_bytes(&mut b);
+    b
 }
 
 fn write_public_file(path: &Path, contents: &[u8]) -> Result<()> {

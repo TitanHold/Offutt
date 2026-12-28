@@ -7,6 +7,7 @@ use offutt_core::StorageBackend;
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OffuttConfig {
     #[serde(default)]
     pub server: ServerSection,
@@ -17,6 +18,7 @@ pub struct OffuttConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ServerSection {
     #[serde(default = "default_bind_addr")]
     pub bind_addr: String,
@@ -34,6 +36,7 @@ impl Default for ServerSection {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CatalogSection {
     pub path: PathBuf,
     pub ed25519_pubkey_path: PathBuf,
@@ -41,6 +44,7 @@ pub struct CatalogSection {
 }
 
 #[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StorageSection {
     pub backend: String,
     pub local_dir: Option<PathBuf>,
@@ -75,6 +79,7 @@ impl std::fmt::Debug for StorageSection {
 }
 
 #[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SecuritySection {
     #[serde(default = "default_max_omaha_body_bytes")]
     pub max_omaha_body_bytes: usize,
@@ -191,6 +196,12 @@ impl OffuttConfig {
     }
 
     pub fn build_storage_backend(&self) -> Result<StorageBackend> {
+        let pub_url = self.server.public_base_url.trim();
+        if (!pub_url.starts_with("https://") && !pub_url.starts_with("http://"))
+            || pub_url.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            anyhow::bail!("server.public_base_url must be an http(s):// URL without whitespace/control chars");
+        }
         match self.storage.backend.trim().to_ascii_lowercase().as_str() {
             "local" | "localfs" => {
                 let root_dir = self
@@ -209,12 +220,50 @@ impl OffuttConfig {
                     .s3_endpoint
                     .clone()
                     .context("storage.s3_endpoint is required for s3/r2 backend")?;
+                if (!endpoint.starts_with("https://") && !endpoint.starts_with("http://"))
+                    || endpoint.contains('?')
+                    || endpoint.contains('#')
+                    || endpoint.chars().any(|c| c.is_control() || c.is_whitespace())
+                {
+                    anyhow::bail!("storage.s3_endpoint must be a clean http(s):// URL");
+                }
                 let bucket = self
                     .storage
                     .s3_bucket
                     .clone()
                     .context("storage.s3_bucket is required for s3/r2 backend")?;
+                if bucket.trim().is_empty() || bucket.contains('/') || bucket.chars().any(|c| c.is_whitespace()) {
+                    anyhow::bail!("storage.s3_bucket must be non-empty and contain no '/' or whitespace");
+                }
                 let region = self.storage.s3_region.clone().unwrap_or_else(|| "auto".to_string());
+                if region.trim().is_empty() || region.contains('/') || region.chars().any(|c| c.is_whitespace()) {
+                    anyhow::bail!("storage.s3_region must be non-empty and contain no '/' or whitespace");
+                }
+                let presign_ttl_secs = self.storage.s3_presign_ttl_secs.unwrap_or(900);
+                if presign_ttl_secs == 0 || presign_ttl_secs > 604_800 {
+                    anyhow::bail!("storage.s3_presign_ttl_secs must be within 1..=604800");
+                }
+                if let Some(ref s3_pub) = self.storage.s3_public_base_url {
+                    if (!s3_pub.starts_with("https://") && !s3_pub.starts_with("http://"))
+                        || s3_pub.chars().any(|c| c.is_control() || c.is_whitespace())
+                    {
+                        anyhow::bail!("storage.s3_public_base_url must be a clean http(s):// URL");
+                    }
+                } else if self
+                    .storage
+                    .s3_access_key_id
+                    .as_deref()
+                    .is_none_or(|s| s.trim().is_empty())
+                    || self
+                        .storage
+                        .s3_secret_access_key
+                        .as_deref()
+                        .is_none_or(|s| s.trim().is_empty())
+                {
+                    anyhow::bail!(
+                        "s3/r2 backend requires either storage.s3_public_base_url or access_key_id + secret_access_key"
+                    );
+                }
                 Ok(StorageBackend::S3R2 {
                     endpoint,
                     bucket,
@@ -223,7 +272,7 @@ impl OffuttConfig {
                     access_key_id: self.storage.s3_access_key_id.clone(),
                     secret_access_key: self.storage.s3_secret_access_key.clone(),
                     key_prefix: self.storage.s3_key_prefix.clone().unwrap_or_default(),
-                    presign_ttl_secs: self.storage.s3_presign_ttl_secs.unwrap_or(900),
+                    presign_ttl_secs,
                     server_base_url: self.server.public_base_url.clone(),
                 })
             }

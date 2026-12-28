@@ -196,6 +196,24 @@ pub fn presign_s3_get_url(
     now: DateTime<Utc>,
 ) -> Result<String> {
     let clean_endpoint = endpoint.trim_end_matches('/');
+    if clean_endpoint.contains('?')
+        || clean_endpoint.contains('#')
+        || clean_endpoint.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(OffuttError::Storage(format!(
+            "S3/R2 endpoint URL '{endpoint}' must not contain query, fragment, or control/whitespace chars"
+        )));
+    }
+    if bucket.trim().is_empty() || bucket.contains('/') || bucket.chars().any(|c| c.is_whitespace()) {
+        return Err(OffuttError::Storage(
+            "S3/R2 bucket must be non-empty without '/'".into(),
+        ));
+    }
+    if region.trim().is_empty() || region.contains('/') || region.chars().any(|c| c.is_whitespace()) {
+        return Err(OffuttError::Storage(
+            "S3/R2 region must be non-empty without '/'".into(),
+        ));
+    }
     let (raw_scheme, host_and_path) = clean_endpoint
         .split_once("://")
         .ok_or_else(|| OffuttError::Storage(format!("invalid S3/R2 endpoint URL '{endpoint}'")))?;
@@ -268,10 +286,11 @@ pub fn presign_s3_get_url(
     let canonical_hash = hex::encode(Sha256::digest(canonical_request.as_bytes()));
     let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{canonical_hash}");
 
-    let k_date = hmac_sha256(format!("AWS4{secret_access_key}").as_bytes(), date_stamp.as_bytes())?;
-    let k_region = hmac_sha256(&k_date, region.as_bytes())?;
-    let k_service = hmac_sha256(&k_region, b"s3")?;
-    let k_signing = hmac_sha256(&k_service, b"aws4_request")?;
+    let aws_secret = zeroize::Zeroizing::new(format!("AWS4{secret_access_key}"));
+    let k_date = zeroize::Zeroizing::new(hmac_sha256(aws_secret.as_bytes(), date_stamp.as_bytes())?);
+    let k_region = zeroize::Zeroizing::new(hmac_sha256(&k_date, region.as_bytes())?);
+    let k_service = zeroize::Zeroizing::new(hmac_sha256(&k_region, b"s3")?);
+    let k_signing = zeroize::Zeroizing::new(hmac_sha256(&k_service, b"aws4_request")?);
     let signature = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes())?);
 
     Ok(format!(

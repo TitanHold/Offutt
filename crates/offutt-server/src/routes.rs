@@ -10,7 +10,7 @@ use axum::http::header::{
     ETAG, IF_RANGE, LOCATION, RANGE, REFERRER_POLICY, RETRY_AFTER, STRICT_TRANSPORT_SECURITY, WWW_AUTHENTICATE,
     X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -96,9 +96,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/payloads/{filename}", get(handle_payload_download))
         .route("/healthz", get(handle_healthz))
         .route("/metrics", get(handle_metrics))
+        .layer(tower_http::trace::TraceLayer::new_for_http())
         .layer(SetResponseHeaderLayer::overriding(
             HeaderName::from_static("permissions-policy"),
-            HeaderValue::from_static("interest-cohort=()"),
+            HeaderValue::from_static("browsing-topics=(), interest-cohort=()"),
         ))
         .layer(SetResponseHeaderLayer::overriding(
             STRICT_TRANSPORT_SECURITY,
@@ -181,11 +182,10 @@ async fn handle_omaha_update(State(state): State<AppState>, body: Bytes) -> Resp
                 .header(CACHE_CONTROL, "no-store")
                 .body(Body::from(xml)),
         ),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed to render Omaha response: {err}"),
-        )
-            .into_response(),
+        Err(err) => {
+            tracing::error!("failed to render Omaha response: {err}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
     }
 }
 
@@ -312,6 +312,7 @@ async fn handle_raw_catalog(State(state): State<AppState>) -> Response {
 
 async fn handle_payload_download(
     State(state): State<AppState>,
+    method: Method,
     Path(filename): Path<String>,
     headers: HeaderMap,
 ) -> Response {
@@ -348,22 +349,37 @@ async fn handle_payload_download(
         }
     };
 
-    state.metrics.payload_downloads_total.fetch_add(1, Ordering::Relaxed);
+    if method != Method::HEAD {
+        state.metrics.payload_downloads_total.fetch_add(1, Ordering::Relaxed);
+    }
 
     match &state.storage {
         StorageBackend::LocalFs { .. } => {
-            let path = match state.storage.resolve_local_file(&filename) {
-                Ok(p) => p,
-                Err(_) => {
-                    return (
-                        StatusCode::NOT_FOUND,
-                        Json(ErrorResponse {
-                            error: format!("payload '{filename}' not found on disk"),
-                        }),
-                    )
-                        .into_response();
-                }
-            };
+            let storage = state.storage.clone();
+            let filename_for_resolve = filename.clone();
+            let path =
+                match tokio::task::spawn_blocking(move || storage.resolve_local_file(&filename_for_resolve)).await {
+                    Ok(Ok(p)) => p,
+                    Ok(Err(_)) => {
+                        return (
+                            StatusCode::NOT_FOUND,
+                            Json(ErrorResponse {
+                                error: format!("payload '{filename}' not found on disk"),
+                            }),
+                        )
+                            .into_response();
+                    }
+                    Err(err) => {
+                        tracing::error!("resolve_local_file task failed: {err}");
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(ErrorResponse {
+                                error: "internal server error".into(),
+                            }),
+                        )
+                            .into_response();
+                    }
+                };
 
             let mut file = match tokio::fs::File::open(&path).await {
                 Ok(f) => f,
@@ -379,11 +395,23 @@ async fn handle_payload_download(
             };
 
             let total_len = match file.metadata().await {
-                Ok(m) => m.len(),
+                Ok(m) if m.is_file() => m.len(),
+                Ok(_) => {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(ErrorResponse {
+                            error: format!("payload '{filename}' is not a regular file"),
+                        }),
+                    )
+                        .into_response();
+                }
                 Err(err) => {
+                    tracing::error!("failed to stat payload '{}': {err}", path.display());
                     return (
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("failed to stat payload: {err}"),
+                        Json(ErrorResponse {
+                            error: "internal server error".into(),
+                        }),
                     )
                         .into_response();
                 }
@@ -459,24 +487,24 @@ async fn handle_payload_download(
                     .header(CACHE_CONTROL, "no-store")
                     .body(Body::empty()),
             ),
-            Err(err) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    error: format!("failed to resolve S3/R2 payload URL: {err}"),
-                }),
-            )
-                .into_response(),
+            Err(err) => {
+                tracing::error!("failed to resolve S3/R2 payload URL: {err}");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorResponse {
+                        error: "internal server error".into(),
+                    }),
+                )
+                    .into_response()
+            }
         },
     }
 }
 
 fn finish_response(res: std::result::Result<Response, axum::http::Error>) -> Response {
     res.unwrap_or_else(|err| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed to construct HTTP response: {err}"),
-        )
-            .into_response()
+        tracing::error!("failed to construct HTTP response: {err}");
+        (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
     })
 }
 
@@ -493,7 +521,11 @@ fn parse_byte_range(header: &str, total_len: u64) -> Option<(u64, u64)> {
     if total_len == 0 {
         return None;
     }
-    let spec = header.trim().strip_prefix("bytes=")?;
+    let trimmed = header.trim();
+    if trimmed.len() < 6 || !trimmed[..6].eq_ignore_ascii_case("bytes=") {
+        return None;
+    }
+    let spec = &trimmed[6..];
     if spec.contains(',') {
         // Multi-range requests are unsupported for OTA binary streams.
         return None;
@@ -562,17 +594,20 @@ fn verify_metrics_bearer(headers: &HeaderMap, expected: &str) -> bool {
     let Some(raw) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()) else {
         return false;
     };
-    let Some(candidate) = raw
-        .trim()
-        .strip_prefix("Bearer ")
-        .or_else(|| raw.trim().strip_prefix("bearer "))
-        .map(str::trim)
-    else {
+    let trimmed = raw.trim();
+    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("bearer ") {
         return false;
-    };
+    }
+    let candidate = trimmed[7..].trim();
     let expected_hash = Sha256::digest(expected.as_bytes());
     let candidate_hash = Sha256::digest(candidate.as_bytes());
     bool::from(expected_hash.ct_eq(&candidate_hash))
+}
+
+fn has_proxy_forwarding_headers(headers: &HeaderMap) -> bool {
+    ["forwarded", "x-forwarded-for", "x-real-ip", "cf-connecting-ip"]
+        .iter()
+        .any(|name| headers.contains_key(*name))
 }
 
 async fn handle_metrics(
@@ -592,14 +627,13 @@ async fn handle_metrics(
         }
     } else {
         let is_loopback = peer.is_some_and(|axum::extract::Extension(ci)| ci.0.ip().is_loopback());
-        if !is_loopback {
+        if !is_loopback || has_proxy_forwarding_headers(&headers) {
             return finish_response(
                 Response::builder()
-                    .status(StatusCode::UNAUTHORIZED)
-                    .header(WWW_AUTHENTICATE, "Bearer realm=\"offutt-metrics\"")
+                    .status(StatusCode::FORBIDDEN)
                     .header(CACHE_CONTROL, "no-store")
                     .body(Body::from(
-                        "metrics_bearer_token required for non-loopback /metrics access",
+                        "metrics_bearer_token required for non-loopback or proxied /metrics access",
                     )),
             );
         }

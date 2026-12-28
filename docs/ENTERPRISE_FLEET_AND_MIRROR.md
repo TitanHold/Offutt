@@ -14,7 +14,7 @@ All enterprise trust objects reuse Offutt's offline **Ed25519 + NIST FIPS 204 ML
 | **Policy Bundle** | `titanium-policy-v1` | `b"titanium-policy-v1:" \|\| canonical_json_bytes` | `org_id`, `scope`, `policy_epoch`, `expires_at`, `auth`, `network_onc`, `browser_policy`, `usbguard_allowlist_rules`, `offutt`, `telemetry` |
 | **Bounded Action** | `titanium-action-v1` | `b"titanium-action-v1:" \|\| canonical_json_bytes` | `org_id`, `action_id`, `target_device_id`, `tpm_ek_sha256`, `action_seq`, `action`, `params`, `expires_at` |
 
-### Planned `offutt-ctl` Subcommands
+### Implemented `offutt-ctl` Subcommands
 ```bash
 # Generate offline organization authority keys (separate from OS OTA keys if desired)
 offutt-ctl ent-keygen --out-dir ./org-keys
@@ -38,6 +38,15 @@ offutt-ctl sign-action \
 
 # Offline verification (fails if either Ed25519 or ML-DSA-87 fails or expired)
 offutt-ctl verify-envelope --in policy.signed.json --keys ./org-keys
+
+# Verify device-signed titanium-receipt-v1 action completion receipt
+offutt-ctl verify-receipt \
+  --in act-19.receipt.json \
+  --device-pubkey ./device-ed25519.pub \
+  --expected-org corp.example \
+  --expected-device-id d-7f3a91c0 \
+  --expected-action-id act-20261228-00019 \
+  --expected-seq 19
 ```
 
 > **Action Enum Allowlist:** `sign-action` and `titanium-entd` strictly accept only `FORCE_OTA_CHECK`, `LOCK_SESSION`, `REVOKE_AUTH_LEASE`, `REBOOT_SCHEDULED`, and `REMOTE_WIPE`. Arbitrary shell/script payloads are rejected at schema parse time.
@@ -83,7 +92,7 @@ Both the **Cloudflare `titanium-fleet-ingest` Worker** (`D1 + Analytics Engine +
 | `/v1/telemetry/heartbeat` | `POST` | `chapsd` mTLS + device sig | Accepts privacy-bounded heartbeat matching active telemetry tier (`health_only`, `security_audit`, `full_fleet`); strictly rejects prohibited PII keys |
 | `/v1/telemetry/events` | `POST` | `chapsd` mTLS + device sig | Batch upload of structured security/audit events; on `Tier B` forwards formatted `RFC 5424` syslog lines (`[titanium@59999 ...]`) to local DSM Log Center `TCP/6514` (Synology) or writes to Windows Event Log channel `TitaniumOS-Enterprise` (Windows Server) |
 | `/v1/actions/{device_id}` | `GET` | `chapsd` mTLS (+ Access Service Token on Cloudflare) | Returns pending offline-signed `titanium-action-v1` envelopes with `action_seq > acked_seq` and `now < expires_at` |
-| `/v1/actions/{action_id}/ack` | `POST` | `chapsd` mTLS + device sig | Records signed execution receipt (`status`: `applied` / `rejected` / `expired`, `action_seq`, `completed_at`, optional error code) |
+| `/v1/actions/{action_id}/ack` | `POST` | `chapsd` mTLS + device sig | Records signed `titanium-receipt-v1` execution receipt (`status`: `executed` / `deferred` / `failed`, `action_seq`, `completed_at`, verified offline via `offutt-ctl verify-receipt`) |
 | `/v1/healthz` | `GET` | Unauthenticated / LAN | Liveness check (`200 OK`, schema version, active DB status; zero device PII) |
 
 ### Storage & Telemetry Mapping Parity

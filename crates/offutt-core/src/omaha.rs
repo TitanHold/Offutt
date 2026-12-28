@@ -379,18 +379,13 @@ pub fn resolve_update(
     };
 
     let payload = if app.delta_okay && allow_delta_from_client {
+        // Exact trimmed string match only: v2 Ed25519 + ML-DSA-87 payload signatures
+        // bind the literal source_version string, so semantic fallback (e.g.
+        // "2026.12.04" -> "2026.12.04.0") would fail verification on the device.
         let trimmed_ver = app.version.trim();
         release
             .delta_payloads
             .get(trimmed_ver)
-            .or_else(|| {
-                release.delta_payloads.iter().find_map(|(k, v)| {
-                    ReleaseVersion::parse(k)
-                        .ok()
-                        .filter(|parsed| parsed == &client_version)
-                        .map(|_| v)
-                })
-            })
             .cloned()
             .unwrap_or_else(|| release.full_payload.clone())
     } else {
@@ -740,14 +735,15 @@ mod tests {
             other => panic!("unexpected outcome: {other:?}"),
         }
 
-        // Trimmed / trailing-zero equivalent client version matches delta key
+        // Trimmed equivalent without exact source string falls back to full payload
+        // so the device's v2 bound signature verification never fails.
         let req_equiv_delta = OmahaAppRequest {
             version: " 2026.12.04 ".into(),
             ..req_delta.clone()
         };
         match resolve_update(&cat, &req_equiv_delta, &storage, now) {
             OmahaAppOutcome::UpdateAvailable(dir) => {
-                assert!(dir.payload.is_delta, "normalized delta key should match");
+                assert!(!dir.payload.is_delta, "non-exact delta source must fall back to full");
                 assert_eq!(dir.target_version, "2026.12.05.0");
             }
             other => panic!("unexpected outcome: {other:?}"),
