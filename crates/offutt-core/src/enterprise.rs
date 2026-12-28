@@ -41,6 +41,9 @@ pub const ACTION_MLDSA_CONTEXT: &[u8] = b"titanium-action-v1";
 /// Maximum allowed TTL for bounded lifecycle actions (7 days).
 pub const MAX_ACTION_TTL_SECS: i64 = 7 * 86_400;
 
+pub const RECEIPT_SCHEMA: &str = "titanium-receipt-v1";
+pub const RECEIPT_DOMAIN_PREFIX: &[u8] = b"titanium-receipt-v1:";
+
 /// Maximum permitted future skew for `issued_at` relative to `now` (5 minutes).
 pub const MAX_CLOCK_SKEW_SECS: i64 = 300;
 /// Maximum permitted `grace_seconds` for `REBOOT_SCHEDULED` (24 hours).
@@ -1154,6 +1157,181 @@ pub fn verify_action_envelope<'a>(
         }
     }
     Ok(payload)
+}
+
+/// Status reported in a device-signed `titanium-receipt-v1` completion receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionStatus {
+    Executed,
+    Deferred,
+    Failed,
+}
+
+/// Canonical receipt payload signed by the device Ed25519 key for `/v1/actions/{id}/ack`.
+///
+/// Matches `TitaniumOS/crates/titanium-entd/src/actions.rs::ActionReceipt` byte-for-byte.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActionReceipt {
+    pub schema: String,
+    pub org_id: String,
+    pub device_id: String,
+    pub action_id: String,
+    pub action_seq: u64,
+    pub action: LifecycleAction,
+    pub status: ActionStatus,
+    #[serde(with = "rfc3339_utc_secs")]
+    pub completed_at: DateTime<Utc>,
+}
+
+/// Wire envelope emitted by `titanium-entd` to `/v1/actions/{action_id}/ack`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedActionReceiptWire {
+    pub receipt: ActionReceipt,
+    pub ack_path: String,
+    pub device_key_id: String,
+    pub device_signature_ed25519_b64: String,
+    #[serde(default)]
+    pub syslog_event: Option<String>,
+}
+
+/// Optional binding expectations when verifying a device-signed completion receipt.
+#[derive(Debug, Clone, Default)]
+pub struct ReceiptVerifyOptions {
+    pub expected_org_id: Option<String>,
+    pub expected_device_id: Option<String>,
+    pub expected_action_id: Option<String>,
+    pub expected_action_seq: Option<u64>,
+}
+
+/// Computes `RECEIPT_DOMAIN_PREFIX || canonical_json_bytes(receipt)`.
+pub fn receipt_signing_message(receipt: &ActionReceipt) -> Result<Vec<u8>> {
+    let canon = canonical_json_bytes(receipt)?;
+    let mut msg = Vec::with_capacity(RECEIPT_DOMAIN_PREFIX.len() + canon.len());
+    msg.extend_from_slice(RECEIPT_DOMAIN_PREFIX);
+    msg.extend_from_slice(&canon);
+    Ok(msg)
+}
+
+/// Signs an `ActionReceipt` with the device Ed25519 key (matching `titanium-entd`).
+pub fn sign_action_receipt(
+    receipt: &ActionReceipt,
+    device_signing_key: &SigningKey,
+) -> Result<SignedActionReceiptWire> {
+    if receipt.schema != RECEIPT_SCHEMA {
+        return Err(OffuttError::InvalidEnvelope(format!(
+            "unexpected receipt schema '{}' (expected '{RECEIPT_SCHEMA}')",
+            receipt.schema
+        )));
+    }
+    validate_org_id(&receipt.org_id)?;
+    validate_safe_id("device_id", &receipt.device_id)?;
+    validate_safe_id("action_id", &receipt.action_id)?;
+    if receipt.action_seq == 0 {
+        return Err(OffuttError::InvalidEnvelope("receipt action_seq must be >= 1".into()));
+    }
+    let msg = receipt_signing_message(receipt)?;
+    let device_key_id = ed25519_key_id(&device_signing_key.verifying_key());
+    let device_signature_ed25519_b64 = sign_ed25519_b64(device_signing_key, &msg);
+    Ok(SignedActionReceiptWire {
+        ack_path: format!("/v1/actions/{}/ack", receipt.action_id),
+        receipt: receipt.clone(),
+        device_key_id,
+        device_signature_ed25519_b64,
+        syslog_event: None,
+    })
+}
+
+/// Verifies a device-signed `titanium-receipt-v1` envelope and optional binding checks.
+pub fn verify_action_receipt<'a>(
+    wire: &'a SignedActionReceiptWire,
+    device_verifying_key: &VerifyingKey,
+    opts: &ReceiptVerifyOptions,
+) -> Result<&'a ActionReceipt> {
+    if wire.receipt.schema != RECEIPT_SCHEMA {
+        return Err(OffuttError::InvalidEnvelope(format!(
+            "unexpected receipt schema '{}' (expected '{RECEIPT_SCHEMA}')",
+            wire.receipt.schema
+        )));
+    }
+    validate_org_id(&wire.receipt.org_id)?;
+    validate_safe_id("device_id", &wire.receipt.device_id)?;
+    validate_safe_id("action_id", &wire.receipt.action_id)?;
+    if wire.receipt.action_seq == 0 {
+        return Err(OffuttError::InvalidEnvelope("receipt action_seq must be >= 1".into()));
+    }
+    let expected_ack_path = format!("/v1/actions/{}/ack", wire.receipt.action_id);
+    if wire.ack_path != expected_ack_path {
+        return Err(OffuttError::InvalidEnvelope(format!(
+            "receipt ack_path '{}' does not match '{expected_ack_path}'",
+            wire.ack_path
+        )));
+    }
+    let expected_key_id = ed25519_key_id(device_verifying_key);
+    let key_match: bool = wire.device_key_id.as_bytes().ct_eq(expected_key_id.as_bytes()).into();
+    if !key_match {
+        return Err(OffuttError::InvalidSignature(format!(
+            "receipt device_key_id '{}' does not match '{expected_key_id}'",
+            wire.device_key_id
+        )));
+    }
+    if wire.device_signature_ed25519_b64.is_empty()
+        || wire.device_signature_ed25519_b64.trim() != wire.device_signature_ed25519_b64
+    {
+        return Err(OffuttError::InvalidSignature(
+            "missing or non-canonical device Ed25519 signature".into(),
+        ));
+    }
+    let msg = receipt_signing_message(&wire.receipt)?;
+    verify_ed25519_b64(device_verifying_key, &msg, &wire.device_signature_ed25519_b64)?;
+
+    if let Some(ref exp_org) = opts.expected_org_id {
+        if wire.receipt.org_id != *exp_org {
+            return Err(OffuttError::InvalidEnvelope(format!(
+                "receipt org_id '{}' does not match '{exp_org}'",
+                wire.receipt.org_id
+            )));
+        }
+    }
+    if let Some(ref exp_dev) = opts.expected_device_id {
+        if wire.receipt.device_id != *exp_dev {
+            return Err(OffuttError::InvalidEnvelope(format!(
+                "receipt device_id '{}' does not match '{exp_dev}'",
+                wire.receipt.device_id
+            )));
+        }
+    }
+    if let Some(ref exp_act) = opts.expected_action_id {
+        if wire.receipt.action_id != *exp_act {
+            return Err(OffuttError::InvalidEnvelope(format!(
+                "receipt action_id '{}' does not match '{exp_act}'",
+                wire.receipt.action_id
+            )));
+        }
+    }
+    if let Some(exp_seq) = opts.expected_action_seq {
+        if wire.receipt.action_seq != exp_seq {
+            return Err(OffuttError::InvalidEnvelope(format!(
+                "receipt action_seq {} does not match {exp_seq}",
+                wire.receipt.action_seq
+            )));
+        }
+    }
+    Ok(&wire.receipt)
+}
+
+/// Decodes a raw 32-byte Ed25519 verifying key from standard Base64.
+pub fn decode_ed25519_verifying_key_b64(b64: &str) -> Result<VerifyingKey> {
+    let raw = BASE64
+        .decode(b64.trim())
+        .map_err(|e| OffuttError::InvalidEnvelope(format!("invalid Ed25519 pubkey b64: {e}")))?;
+    let arr: [u8; 32] = raw
+        .try_into()
+        .map_err(|_| OffuttError::InvalidEnvelope("Ed25519 pubkey must decode to 32 bytes".into()))?;
+    VerifyingKey::from_bytes(&arr)
+        .map_err(|e| OffuttError::InvalidEnvelope(format!("invalid Ed25519 verifying key bytes: {e}")))
 }
 
 /// Parses an unsigned enterprise payload JSON string while strictly rejecting

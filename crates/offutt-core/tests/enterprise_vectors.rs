@@ -12,8 +12,9 @@ use fips204::ml_dsa_87;
 use fips204::traits::SerDes;
 use offutt_core::crypto::{ed25519_key_id, mldsa87_key_id};
 use offutt_core::enterprise::{
-    canonical_json_bytes, envelope_signing_message, verify_any_envelope, AnySignedEnvelope, VerifyOptions,
-    ACTION_SCHEMA, ENROLL_SCHEMA, POLICY_SCHEMA,
+    canonical_json_bytes, envelope_signing_message, receipt_signing_message, verify_action_receipt,
+    verify_any_envelope, AnySignedEnvelope, ReceiptVerifyOptions, SignedActionReceiptWire, VerifyOptions,
+    ACTION_SCHEMA, ENROLL_SCHEMA, POLICY_SCHEMA, RECEIPT_SCHEMA,
 };
 use sha2::{Digest, Sha256};
 
@@ -93,4 +94,41 @@ fn fixture_envelopes_verify_byte_for_byte_with_public_keys_only() {
             "signing message SHA-256 mismatch for {key}"
         );
     }
+
+    // Verify titanium-receipt-v1 deterministic cross-crate vector.
+    let receipt_entry = &fixture["receipt"];
+    let dev_pub_raw: [u8; 32] = BASE64
+        .decode(receipt_entry["device_ed25519_pubkey_b64"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let dev_vk = VerifyingKey::from_bytes(&dev_pub_raw).unwrap();
+    let wire: SignedActionReceiptWire =
+        serde_json::from_value(receipt_entry["wire"].clone()).expect("valid receipt wire");
+    let verified_rcpt = verify_action_receipt(
+        &wire,
+        &dev_vk,
+        &ReceiptVerifyOptions {
+            expected_org_id: Some("corp.example".into()),
+            expected_device_id: Some("d-7f3a91c0".into()),
+            expected_action_id: Some("act-20261220-00019".into()),
+            expected_action_seq: Some(19),
+        },
+    )
+    .expect("receipt fixture must verify");
+    assert_eq!(verified_rcpt.schema, RECEIPT_SCHEMA);
+    let rcpt_canon = canonical_json_bytes(verified_rcpt).unwrap();
+    let rcpt_msg = receipt_signing_message(verified_rcpt).unwrap();
+    assert_eq!(
+        String::from_utf8(rcpt_canon.clone()).unwrap(),
+        receipt_entry["canonical_json"].as_str().unwrap()
+    );
+    assert_eq!(
+        hex::encode(Sha256::digest(&rcpt_canon)),
+        receipt_entry["canonical_sha256"].as_str().unwrap()
+    );
+    assert_eq!(
+        hex::encode(Sha256::digest(&rcpt_msg)),
+        receipt_entry["signing_message_sha256"].as_str().unwrap()
+    );
 }

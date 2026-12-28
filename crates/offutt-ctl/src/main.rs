@@ -24,8 +24,9 @@ use offutt_core::crypto::{
     sign_bound_payload_ed25519, sign_bound_payload_mldsa87, verify_bound_payload_ed25519, verify_bound_payload_mldsa87,
 };
 use offutt_core::enterprise::{
-    parse_unsigned_payload, sign_envelope, verify_any_envelope, ActionParams, ActionPayload, AnySignedEnvelope,
-    EnrollPayload, LifecycleAction, PolicyPayload, VerifyOptions, ACTION_SCHEMA,
+    decode_ed25519_verifying_key_b64, parse_unsigned_payload, sign_envelope, verify_action_receipt,
+    verify_any_envelope, ActionParams, ActionPayload, AnySignedEnvelope, EnrollPayload, LifecycleAction, PolicyPayload,
+    ReceiptVerifyOptions, SignedActionReceiptWire, VerifyOptions, ACTION_SCHEMA,
 };
 use offutt_core::{validate_payload_filename, ReleaseVersion};
 use rsa::pkcs8::{EncodePublicKey, LineEnding};
@@ -276,6 +277,23 @@ enum Commands {
         #[arg(long)]
         allow_expired: bool,
     },
+
+    /// Verify a device-signed `titanium-receipt-v1` action completion receipt.
+    VerifyReceipt {
+        #[arg(long = "in")]
+        input: PathBuf,
+        /// Raw 32-byte Ed25519 device public key in Base64, or path to a file containing Base64/PEM.
+        #[arg(long)]
+        device_pubkey: String,
+        #[arg(long)]
+        expected_org: Option<String>,
+        #[arg(long)]
+        expected_device_id: Option<String>,
+        #[arg(long)]
+        expected_action_id: Option<String>,
+        #[arg(long)]
+        expected_seq: Option<u64>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -510,6 +528,21 @@ fn run(cli: Cli) -> Result<()> {
             expected_device_id,
             expected_tpm_ek,
             allow_expired,
+        }),
+        Commands::VerifyReceipt {
+            input,
+            device_pubkey,
+            expected_org,
+            expected_device_id,
+            expected_action_id,
+            expected_seq,
+        } => cmd_verify_receipt(VerifyReceiptArgs {
+            input,
+            device_pubkey,
+            expected_org,
+            expected_device_id,
+            expected_action_id,
+            expected_seq,
         }),
     }
 }
@@ -1383,5 +1416,53 @@ fn cmd_verify_envelope(args: VerifyEnvelopeArgs) -> Result<()> {
             a.payload.expires_at.to_rfc3339()
         ),
     }
+    Ok(())
+}
+
+struct VerifyReceiptArgs {
+    input: PathBuf,
+    device_pubkey: String,
+    expected_org: Option<String>,
+    expected_device_id: Option<String>,
+    expected_action_id: Option<String>,
+    expected_seq: Option<u64>,
+}
+
+fn load_device_ed25519_pubkey(spec: &str) -> Result<ed25519_dalek::VerifyingKey> {
+    let p = Path::new(spec);
+    if p.is_file() {
+        if let Ok(vk) = load_ed25519_verifying_key(p) {
+            return Ok(vk);
+        }
+        let text = fs::read_to_string(p).with_context(|| format!("failed to read device pubkey '{}'", p.display()))?;
+        return Ok(decode_ed25519_verifying_key_b64(&text)?);
+    }
+    Ok(decode_ed25519_verifying_key_b64(spec)?)
+}
+
+fn cmd_verify_receipt(args: VerifyReceiptArgs) -> Result<()> {
+    let device_vk = load_device_ed25519_pubkey(&args.device_pubkey)?;
+    let raw = fs::read_to_string(&args.input)
+        .with_context(|| format!("failed to read receipt '{}'", args.input.display()))?;
+    let wire: SignedActionReceiptWire =
+        serde_json::from_str(&raw).context("failed to parse titanium-receipt-v1 JSON")?;
+    let opts = ReceiptVerifyOptions {
+        expected_org_id: args.expected_org,
+        expected_device_id: args.expected_device_id,
+        expected_action_id: args.expected_action_id,
+        expected_action_seq: args.expected_seq,
+    };
+    let verified = verify_action_receipt(&wire, &device_vk, &opts)?;
+    println!(
+        "Receipt OK: schema={} org_id={} device_id={} action_id={} seq={} action={} status={:?} key_id={}",
+        verified.schema,
+        verified.org_id,
+        verified.device_id,
+        verified.action_id,
+        verified.action_seq,
+        verified.action.as_str(),
+        verified.status,
+        wire.device_key_id
+    );
     Ok(())
 }

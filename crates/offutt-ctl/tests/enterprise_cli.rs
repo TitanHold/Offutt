@@ -359,6 +359,52 @@ fn enterprise_cli_roundtrip_and_negative_security_paths() {
     .status
     .success());
 
+    // 4b. Verify device-signed titanium-receipt-v1 via offutt-ctl verify-receipt
+    let dev_sk = ed25519_dalek::SigningKey::from_bytes(&[0x42u8; 32]);
+    let dev_pk_b64 = offutt_core::enterprise::ed25519_pubkey_to_b64(&dev_sk.verifying_key());
+    let rcpt = offutt_core::enterprise::ActionReceipt {
+        schema: offutt_core::enterprise::RECEIPT_SCHEMA.into(),
+        org_id: "corp.example".into(),
+        device_id: "d-7f3a91c0".into(),
+        action_id: "act-20261220-00019".into(),
+        action_seq: 19,
+        action: offutt_core::enterprise::LifecycleAction::RevokeAuthLease,
+        status: offutt_core::enterprise::ActionStatus::Executed,
+        completed_at: chrono::DateTime::parse_from_rfc3339("2026-12-20T12:30:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc),
+    };
+    let rcpt_wire = offutt_core::enterprise::sign_action_receipt(&rcpt, &dev_sk).unwrap();
+    let rcpt_path = root.join("receipt.signed.json");
+    fs::write(&rcpt_path, serde_json::to_vec_pretty(&rcpt_wire).unwrap()).unwrap();
+    let v_rcpt = ok(&[
+        "verify-receipt",
+        "--in",
+        s(&rcpt_path),
+        "--device-pubkey",
+        &dev_pk_b64,
+        "--expected-org",
+        "corp.example",
+        "--expected-device-id",
+        "d-7f3a91c0",
+        "--expected-action-id",
+        "act-20261220-00019",
+        "--expected-seq",
+        "19",
+    ]);
+    assert!(v_rcpt.contains("Receipt OK: schema=titanium-receipt-v1"));
+    assert!(!run(&[
+        "verify-receipt",
+        "--in",
+        s(&rcpt_path),
+        "--device-pubkey",
+        &dev_pk_b64,
+        "--expected-seq",
+        "20",
+    ])
+    .status
+    .success());
+
     // 5. Negative verification tests on signed policy JSON
     // 5a. Wrong verifying keys -> key_id/pqc_key_id mismatch
     assert!(
