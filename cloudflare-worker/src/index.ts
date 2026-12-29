@@ -231,11 +231,17 @@ export default {
 
       const latestMatch = /^\/api\/v1\/channels\/([^/]+)\/latest$/.exec(path);
       if (latestMatch && (method === "GET" || method === "HEAD")) {
+        let decodedChannel: string;
+        try {
+          decodedChannel = decodeURIComponent(latestMatch[1]);
+        } catch {
+          return jsonResponse({ error: "invalid channel percent-encoding" }, 400);
+        }
         const loaded = await loadCatalog(env.OFFUTT_BUCKET, nowMs);
         if (!loaded || loaded.expired) {
           return catalogExpiredResponse();
         }
-        const channelName = normalizeChannelName(decodeURIComponent(latestMatch[1]));
+        const channelName = normalizeChannelName(decodedChannel);
         const channel = loaded.catalog.channels[channelName];
         if (!channel) {
           return jsonResponse({ error: `unknown channel '${channelName}'` }, 404);

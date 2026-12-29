@@ -187,5 +187,65 @@ describe("offutt-edge worker", () => {
       env,
     );
     expect(unlisted.status).toBe(404);
+
+    const headFull = await worker.fetch(
+      new Request("https://offutt.ca/payloads/titaniumos-2026.12.28.1-full.bin", {
+        method: "HEAD",
+      }),
+      env,
+    );
+    expect(headFull.status).toBe(200);
+    expect(headFull.headers.get("content-length")).toBe("16");
+    expect(headFull.headers.get("etag")).toBe('"00112233"');
+
+    const badRange = await worker.fetch(
+      new Request("https://offutt.ca/payloads/titaniumos-2026.12.28.1-full.bin", {
+        headers: { Range: "bytes=999-1000" },
+      }),
+      env,
+    );
+    expect(badRange.status).toBe(416);
+
+    const mismatchedIfRange = await worker.fetch(
+      new Request("https://offutt.ca/payloads/titaniumos-2026.12.28.1-full.bin", {
+        headers: { "If-Range": '"stale-etag"', Range: "bytes=0-3" },
+      }),
+      env,
+    );
+    expect(mismatchedIfRange.status).toBe(200);
+    expect(await mismatchedIfRange.text()).toBe("0123456789abcdef");
+  });
+
+  test("serves channel and catalog JSON endpoints and handles malformed channel encoding", async () => {
+    const env = { OFFUTT_BUCKET: createMockBucket(makeFixture(false)) };
+
+    const channels = await worker.fetch(new Request("https://offutt.ca/api/v1/channels"), env);
+    expect(channels.status).toBe(200);
+    const channelsJson = (await channels.json()) as { epoch: number; channels: Record<string, { latest_version: string }> };
+    expect(channelsJson.epoch).toBe(4);
+    expect(channelsJson.channels.stable.latest_version).toBe("2026.12.28.1");
+
+    const latest = await worker.fetch(new Request("https://offutt.ca/api/v1/channels/stable-channel/latest"), env);
+    expect(latest.status).toBe(200);
+    const latestJson = (await latest.json()) as { channel: string; codebase_url: string };
+    expect(latestJson.channel).toBe("stable");
+    expect(latestJson.codebase_url).toBe("https://offutt.ca/payloads/");
+
+    const malformed = await worker.fetch(new Request("https://offutt.ca/api/v1/channels/%ZZ/latest"), env);
+    expect(malformed.status).toBe(400);
+
+    const rawCatalog = await worker.fetch(new Request("https://offutt.ca/api/v1/catalog.json"), env);
+    expect(rawCatalog.status).toBe(200);
+    const rawJson = (await rawCatalog.json()) as SignedCatalogEnvelope;
+    expect(rawJson.key_id).toBe("kid1");
+
+    const oversized = await worker.fetch(
+      new Request("https://offutt.ca/service/update2", {
+        method: "POST",
+        body: "x".repeat(70_000),
+      }),
+      env,
+    );
+    expect(oversized.status).toBe(413);
   });
 });
