@@ -1,0 +1,24 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "offutt-edge",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-28",
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "r2_buckets": [
+    {
+      "binding": "OFFUTT_BUCKET",
+      "bucket_name": "offutt-updates"
+    }
+  ],
+  "routes": [
+    { "pattern": "offutt.ca/service/update2", "zone_name": "offutt.ca" },
+    { "pattern": "offutt.ca/healthz", "zone_name": "offutt.ca" },
+    { "pattern": "offutt.ca/api/v1/*", "zone_name": "offutt.ca" },
+    { "pattern": "offutt.ca/payloads/*", "zone_name": "offutt.ca" }
+  ]
+}

@@ -141,7 +141,21 @@ TitaniumOS patch `0002-update-engine-offutt-pinning.patch` rejects any Omaha pay
 - **Option A** must use a base URL under `https://offutt.ca/`, such as `https://offutt.ca/payloads` routed to the R2 bucket. A different host such as `https://dl.offutt.ca` makes every device reject the update.
 - **Option B** keeps the advertised URL on `https://offutt.ca/payloads/`, but update_engine then follows the `302` to `*.r2.cloudflarestorage.com` (or S3). Integrity still holds, because the SHA-256 and SHA-512 hashes and the RSA, Ed25519 and ML-DSA-87 signatures are checked after download. However, devices then talk directly to the storage provider, which reveals their IP addresses to a third party and makes downloads depend on that host. Prefer Option A, or local storage, for production.
 
-## 5. Post-Quantum TLS 1.3 Reverse Proxy (`https://offutt.ca`)
+## 5. Cloudflare Worker + R2 Edge (`cloudflare-worker/`)
+
+For serverless hosting on `https://offutt.ca` alongside static Cloudflare Pages (without replacing `/`):
+
+1. Create the R2 bucket `offutt-updates`.
+2. Deploy `cloudflare-worker/` (`offutt-edge`):
+   ```bash
+   cd cloudflare-worker
+   bun test
+   bun x wrangler deploy
+   ```
+   Routes bind only `/service/update2`, `/healthz`, `/api/v1/*`, and `/payloads/*`, leaving the root static site untouched.
+3. Upload the offline-signed catalog envelope (`catalog.json`) and payload binaries (`payloads/<filename>`) into the `offutt-updates` R2 bucket. Until `catalog.json` is present (or when expired), `/healthz`, `/service/update2`, `/api/v1/catalog.json`, and `/payloads/*` fail closed with HTTP `503` and `Retry-After: 300`.
+
+## 6. Post-Quantum TLS 1.3 Reverse Proxy (`https://offutt.ca`)
 
 Terminate TLS on Nginx (OpenSSL 3.5+ / BoringSSL), Caddy, or Cloudflare Edge in front of `127.0.0.1:8080` with **TLS 1.3** and hybrid post-quantum key agreement (`X25519MLKEM768`) enabled so update polling resists "Harvest Now, Decrypt Later" metadata traffic analysis:
 
