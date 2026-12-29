@@ -1,0 +1,15 @@
+{
+  "name": "offutt-edge",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc --noEmit",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20261201.0",
+    "typescript": "^5.9.0",
+    "wrangler": "^4.177.0"
+  }
+}
