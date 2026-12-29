@@ -432,7 +432,7 @@ async fn metrics_without_token_allows_loopback_only() {
     let fixture = build_fixture(false);
     let app = build_router(fixture.app_state.clone());
 
-    // Missing ConnectInfo fails closed (401)
+    // Missing ConnectInfo fails closed (403)
     let unknown_peer = app
         .clone()
         .oneshot(
@@ -444,9 +444,9 @@ async fn metrics_without_token_allows_loopback_only() {
         )
         .await
         .unwrap();
-    assert_eq!(unknown_peer.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(unknown_peer.status(), StatusCode::FORBIDDEN);
 
-    // Non-loopback peer is rejected (401)
+    // Non-loopback peer is rejected (403)
     let mut remote_req = Request::builder()
         .method("GET")
         .uri("/metrics")
@@ -456,7 +456,20 @@ async fn metrics_without_token_allows_loopback_only() {
         .extensions_mut()
         .insert(ConnectInfo::<SocketAddr>("203.0.113.10:54321".parse().unwrap()));
     let remote_resp = app.clone().oneshot(remote_req).await.unwrap();
-    assert_eq!(remote_resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(remote_resp.status(), StatusCode::FORBIDDEN);
+
+    // Loopback peer with proxy forwarding header is rejected (403)
+    let mut proxied_req = Request::builder()
+        .method("GET")
+        .uri("/metrics")
+        .header("x-forwarded-for", "203.0.113.99")
+        .body(Body::empty())
+        .unwrap();
+    proxied_req
+        .extensions_mut()
+        .insert(ConnectInfo::<SocketAddr>("127.0.0.1:54321".parse().unwrap()));
+    let proxied_resp = app.clone().oneshot(proxied_req).await.unwrap();
+    assert_eq!(proxied_resp.status(), StatusCode::FORBIDDEN);
 
     // Loopback peer is allowed (200)
     let mut local_req = Request::builder()

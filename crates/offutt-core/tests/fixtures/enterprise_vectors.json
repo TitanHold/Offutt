@@ -155,5 +155,29 @@
     "signing_message_sha256": "92d8f5413f4f1071b75a68fac0e194d9d1de4a1de94c47e3bba3a14fbf5553df"
   },
   "pqc_key_id": "80d5337fba46deb2",
+  "receipt": {
+    "canonical_json": "{\"action\":\"REVOKE_AUTH_LEASE\",\"action_id\":\"act-20261220-00019\",\"action_seq\":19,\"completed_at\":\"2026-12-20T12:30:00Z\",\"device_id\":\"d-7f3a91c0\",\"org_id\":\"corp.example\",\"schema\":\"titanium-receipt-v1\",\"status\":\"executed\"}",
+    "canonical_sha256": "f08e119dccc362aa028630dc09d1af81c8f6e7ddc981c3b08d43e221a81b963e",
+    "device_ed25519_pubkey_b64": "IVL40Zt5HSRFMkLhXy6rbLfP+ntqXtMAl5YOBpiB2xI=",
+    "device_ed25519_seed_hex": "4242424242424242424242424242424242424242424242424242424242424242",
+    "device_key_id": "3097e2dee2cb4a34",
+    "signing_message_sha256": "09fa2007298038fe68cf42a7e30568d3750b3a3c9176955c92838244c3a4be6e",
+    "wire": {
+      "ack_path": "/v1/actions/act-20261220-00019/ack",
+      "device_key_id": "3097e2dee2cb4a34",
+      "device_signature_ed25519_b64": "S39qKpKV5zYfcuG6CKBs5AnvEEly2FUbHPC484kNouzsGa52zJBJa/Tm0BqjY4WR7KmsNap+VCi/GccDzdyHDw==",
+      "receipt": {
+        "action": "REVOKE_AUTH_LEASE",
+        "action_id": "act-20261220-00019",
+        "action_seq": 19,
+        "completed_at": "2026-12-20T12:30:00Z",
+        "device_id": "d-7f3a91c0",
+        "org_id": "corp.example",
+        "schema": "titanium-receipt-v1",
+        "status": "executed"
+      },
+      "syslog_event": null
+    }
+  },
   "verify_now": "2026-12-20T12:30:00Z"
 }

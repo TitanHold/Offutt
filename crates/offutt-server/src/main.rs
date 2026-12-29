@@ -104,9 +104,14 @@ async fn main() -> Result<()> {
     info!(bind_addr = %config.server.bind_addr, "Offutt update server listening");
 
     let app = build_router(state);
-    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    let serve_fut = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+        .with_graceful_shutdown(shutdown_signal());
+    match tokio::time::timeout(std::time::Duration::from_secs(20), serve_fut).await {
+        Ok(res) => res?,
+        Err(_) => {
+            tracing::warn!("graceful shutdown drain exceeded 20s timeout; exiting");
+        }
+    }
 
     Ok(())
 }

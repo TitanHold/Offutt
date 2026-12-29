@@ -138,6 +138,9 @@ impl Catalog {
                 self.schema_version, CATALOG_SCHEMA_VERSION
             )));
         }
+        if self.epoch == 0 {
+            return Err(OffuttError::InvalidCatalog("catalog epoch must be >= 1".into()));
+        }
         if self.app_id.trim().is_empty() {
             return Err(OffuttError::InvalidCatalog("app_id cannot be empty".into()));
         }
@@ -159,6 +162,12 @@ impl Catalog {
         }
 
         for (channel_key, channel) in &self.channels {
+            if channel_key != &normalize_channel_name(channel_key) || channel_key != &channel.name {
+                return Err(OffuttError::InvalidCatalog(format!(
+                    "channel key '{channel_key}' must be normalized and match channel.name '{}'",
+                    channel.name
+                )));
+            }
             if let Some(ref latest) = channel.latest_version {
                 ReleaseVersion::parse(latest)?;
                 if !channel.releases.contains_key(latest) {
@@ -428,7 +437,7 @@ pub fn verify_and_decode_with_options(
         &envelope.freshness_signature_ml_dsa_87,
     )?;
 
-    if !allow_expired && now > catalog.expires_at {
+    if !allow_expired && now >= catalog.expires_at {
         return Err(OffuttError::CatalogExpired {
             expires_at: catalog.expires_at.to_rfc3339(),
             now: now.to_rfc3339(),

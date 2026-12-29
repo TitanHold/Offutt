@@ -77,15 +77,28 @@ impl AppState {
 
     pub async fn reload_catalog(&self, catalog_path: &Path) -> Result<u64> {
         let now = Utc::now();
-        match load_and_verify_catalog(
-            catalog_path,
-            &self.verifying_key,
-            &self.pqc_verifying_key,
-            now,
-            self.enforce_catalog_expiry,
-        ) {
+        let path_owned = catalog_path.to_path_buf();
+        let vk = self.verifying_key;
+        let pqc_vk = self.pqc_verifying_key.clone();
+        let enforce_expiry = self.enforce_catalog_expiry;
+        let load_res = tokio::task::spawn_blocking(move || {
+            load_and_verify_catalog(&path_owned, &vk, &pqc_vk, now, enforce_expiry)
+        })
+        .await
+        .context("catalog reload worker panicked")?;
+        match load_res {
             Ok(candidate) => {
                 let mut guard = self.catalog.write().await;
+                if candidate.catalog.app_id != guard.catalog.app_id || candidate.catalog.board != guard.catalog.board {
+                    self.metrics.catalog_reload_errors_total.fetch_add(1, Ordering::Relaxed);
+                    anyhow::bail!(
+                        "catalog reload identity mismatch (expected {}/{}, got {}/{})",
+                        guard.catalog.app_id,
+                        guard.catalog.board,
+                        candidate.catalog.app_id,
+                        candidate.catalog.board
+                    );
+                }
                 if let Err(err) = validate_catalog_progression(
                     &guard.envelope,
                     guard.catalog.epoch,

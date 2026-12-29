@@ -46,7 +46,7 @@ Offutt separates online serving from offline release authority using hybrid clas
 - Max body size: `65536` bytes (`413 Payload Too Large` above limit).
 - XML parser explicitly rejects `<!DOCTYPE` and `<!ENTITY` declarations and bounds nesting depth (`<= 32`).
 - Required attributes: `<request protocol="3.0">`, `<app appid="..." version="...">`, and `<updatecheck/>`.
-- Optional attributes: `track` (defaults to `stable`), `board` (checked against `catalog.board` when present), `delta_okay` (`true`/`1`), `cohort` (used solely for stateless deterministic `SHA256(version:cohort) % 100` staged rollout bucketing).
+- Optional attributes: `track` (defaults to `stable`), `board` (checked against `catalog.board` when present), `delta_okay` (`true`/`1`), `cohort` (used solely for stateless deterministic multiply-high `SHA256(version:cohort)` staged rollout bucketing over `0..100`).
 
 ### Privacy Guarantees
 
@@ -87,4 +87,4 @@ When an update is available, `<action>` includes both ChromiumOS `update_engine`
 - `GET /api/v1/catalog.json` — Raw schema v3 `SignedCatalogEnvelope` for independent auditors and mirrors.
 - `GET /payloads/{filename}` — Content-verified payload download with `ETag`, `Cache-Control: immutable`, and HTTP `Range` byte-serving (or `302 Found` to Cloudflare R2 / AWS S3 SigV4 presigned URLs).
 - `GET /healthz` — Liveness & catalog expiry status (`200` healthy / `503` expired).
-- `GET /metrics` — Prometheus exposition metrics (aggregate counters only).
+- `GET /metrics` — Prometheus exposition metrics (aggregate counters only; requires `Authorization: Bearer <token>` when `metrics_bearer_token` is configured, or strict non-proxied loopback access otherwise).

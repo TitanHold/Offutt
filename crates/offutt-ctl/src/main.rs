@@ -24,8 +24,10 @@ use offutt_core::crypto::{
     sign_bound_payload_ed25519, sign_bound_payload_mldsa87, verify_bound_payload_ed25519, verify_bound_payload_mldsa87,
 };
 use offutt_core::enterprise::{
-    parse_unsigned_payload, sign_envelope, verify_any_envelope, ActionParams, ActionPayload, AnySignedEnvelope,
-    EnrollPayload, LifecycleAction, PolicyPayload, VerifyOptions, ACTION_SCHEMA,
+    decode_ed25519_verifying_key_b64, parse_action_receipt_wire, parse_unsigned_payload, sign_envelope,
+    verify_action_receipt, verify_any_envelope, ActionParams, ActionPayload, AnySignedEnvelope, EnrollPayload,
+    LifecycleAction, PolicyPayload, ReceiptVerifyOptions, VerifyOptions, ACTION_SCHEMA, MAX_ENROLL_TTL_SECS,
+    MAX_POLICY_TTL_SECS,
 };
 use offutt_core::{validate_payload_filename, ReleaseVersion};
 use rsa::pkcs8::{EncodePublicKey, LineEnding};
@@ -50,6 +52,9 @@ enum Commands {
         out_dir: PathBuf,
         #[arg(long, default_value_t = 4096)]
         rsa_bits: usize,
+        /// Overwrite existing key files in --out-dir.
+        #[arg(long)]
+        force: bool,
     },
 
     /// Initialize an empty hybrid-signed release catalog (epoch 1, schema v3).
@@ -201,6 +206,9 @@ enum Commands {
     EntKeygen {
         #[arg(long)]
         out_dir: PathBuf,
+        /// Overwrite existing key files in --out-dir.
+        #[arg(long)]
+        force: bool,
     },
 
     /// Sign an enterprise enrollment manifest (`titanium-enroll-v1`).
@@ -276,6 +284,23 @@ enum Commands {
         #[arg(long)]
         allow_expired: bool,
     },
+
+    /// Verify a device-signed `titanium-receipt-v1` action completion receipt.
+    VerifyReceipt {
+        #[arg(long = "in")]
+        input: PathBuf,
+        /// Raw 32-byte Ed25519 device public key in Base64, or path to a file containing Base64/PEM.
+        #[arg(long)]
+        device_pubkey: String,
+        #[arg(long)]
+        expected_org: Option<String>,
+        #[arg(long)]
+        expected_device_id: Option<String>,
+        #[arg(long)]
+        expected_action_id: Option<String>,
+        #[arg(long)]
+        expected_seq: Option<u64>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -341,7 +366,11 @@ fn main() -> Result<()> {
 
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
-        Commands::Keygen { out_dir, rsa_bits } => cmd_keygen(&out_dir, rsa_bits),
+        Commands::Keygen {
+            out_dir,
+            rsa_bits,
+            force,
+        } => cmd_keygen(&out_dir, rsa_bits, force),
         Commands::InitCatalog {
             app_id,
             board,
@@ -452,7 +481,7 @@ fn run(cli: Cli) -> Result<()> {
             ttl_hours,
         } => cmd_refresh_catalog(&catalog, &ed25519_key, &mldsa87_key, &mldsa87_pubkey, ttl_hours),
         Commands::Inspect { catalog } => cmd_inspect(&catalog),
-        Commands::EntKeygen { out_dir } => cmd_ent_keygen(&out_dir),
+        Commands::EntKeygen { out_dir, force } => cmd_ent_keygen(&out_dir, force),
         Commands::SignEnroll {
             input,
             out,
@@ -511,11 +540,57 @@ fn run(cli: Cli) -> Result<()> {
             expected_tpm_ek,
             allow_expired,
         }),
+        Commands::VerifyReceipt {
+            input,
+            device_pubkey,
+            expected_org,
+            expected_device_id,
+            expected_action_id,
+            expected_seq,
+        } => cmd_verify_receipt(VerifyReceiptArgs {
+            input,
+            device_pubkey,
+            expected_org,
+            expected_device_id,
+            expected_action_id,
+            expected_seq,
+        }),
     }
 }
 
-fn cmd_keygen(out_dir: &Path, rsa_bits: usize) -> Result<()> {
+fn refuse_overwrite_keys(out_dir: &Path, filenames: &[&str], force: bool) -> Result<()> {
+    if force {
+        return Ok(());
+    }
+    let existing: Vec<String> = filenames
+        .iter()
+        .filter(|name| out_dir.join(name).exists())
+        .map(|name| (*name).to_string())
+        .collect();
+    if !existing.is_empty() {
+        bail!(
+            "refusing to overwrite existing key file(s) in '{}': {} (pass --force to overwrite)",
+            out_dir.display(),
+            existing.join(", ")
+        );
+    }
+    Ok(())
+}
+
+fn cmd_keygen(out_dir: &Path, rsa_bits: usize, force: bool) -> Result<()> {
     fs::create_dir_all(out_dir)?;
+    refuse_overwrite_keys(
+        out_dir,
+        &[
+            "offutt-ed25519.key",
+            "offutt-ed25519.pub",
+            "offutt-mldsa87.key",
+            "offutt-mldsa87.pub",
+            "update-payload-key.pem",
+            "update-payload-key.pub.pem",
+        ],
+        force,
+    )?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -554,16 +629,20 @@ fn cmd_keygen(out_dir: &Path, rsa_bits: usize) -> Result<()> {
     Ok(())
 }
 
-fn checked_expiry(now: chrono::DateTime<Utc>, ttl_hours: i64) -> Result<chrono::DateTime<Utc>> {
+fn checked_expiry_max(now: chrono::DateTime<Utc>, ttl_hours: i64, max_hours: i64) -> Result<chrono::DateTime<Utc>> {
     if ttl_hours <= 0 {
         bail!("--ttl-hours must be positive");
     }
-    if ttl_hours > MAX_CATALOG_TTL_HOURS {
-        bail!("--ttl-hours ({ttl_hours}) exceeds maximum allowed {MAX_CATALOG_TTL_HOURS}");
+    if ttl_hours > max_hours {
+        bail!("--ttl-hours ({ttl_hours}) exceeds maximum allowed {max_hours}");
     }
     let ttl = Duration::try_hours(ttl_hours).context("--ttl-hours overflows duration range")?;
     now.checked_add_signed(ttl)
         .context("--ttl-hours overflows UTC timestamp range")
+}
+
+fn checked_expiry(now: chrono::DateTime<Utc>, ttl_hours: i64) -> Result<chrono::DateTime<Utc>> {
+    checked_expiry_max(now, ttl_hours, MAX_CATALOG_TTL_HOURS)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -661,6 +740,7 @@ fn cmd_publish(args: PublishArgs) -> Result<()> {
     }
 
     let parsed_ver = ReleaseVersion::parse(&args.version)?;
+    let version = parsed_ver.as_str().to_string();
     let channel_name = normalize_channel_name(&args.channel);
     let filename = extract_filename(&args.file)?;
 
@@ -677,6 +757,17 @@ fn cmd_publish(args: PublishArgs) -> Result<()> {
     let mut catalog = verify_and_decode_with_options(&envelope, &ed_vk, &pqc_pk, now, true)
         .context("existing catalog failed hybrid Ed25519 + ML-DSA-87 verification")?;
 
+    let rsa_pub_pem = rsa_key.to_public_key().to_public_key_pem(LineEnding::LF)?;
+    let catalog_rsa_pem = catalog.rsa_public_key_pem.replace("\r\n", "\n");
+    if rsa_pub_pem.trim() != catalog_rsa_pem.trim() {
+        bail!("--rsa-key public key does not match catalog.rsa_public_key_pem");
+    }
+
+    let delta_from_canon = match args.delta_from {
+        Some(ref src) => Some(ReleaseVersion::parse(src)?.as_str().to_string()),
+        None => None,
+    };
+
     let digest = sha256_file(&args.file)?;
     let eff_meta_size = resolve_metadata_size(&args.file, args.metadata_size, false)?;
     let meta_digest = sha256_prefix(&args.file, eff_meta_size)?;
@@ -688,8 +779,8 @@ fn cmd_publish(args: PublishArgs) -> Result<()> {
         &catalog.app_id,
         &catalog.board,
         &channel_name,
-        &args.version,
-        args.delta_from.as_deref(),
+        &version,
+        delta_from_canon.as_deref(),
     );
     let payload_signature_ed25519 = sign_bound_payload_ed25519(&ed_key, &digest, &binding)?;
     let payload_signature_ml_dsa_87 = sign_bound_payload_mldsa87(&pqc_sk, &digest, &binding)?;
@@ -705,8 +796,8 @@ fn cmd_publish(args: PublishArgs) -> Result<()> {
         metadata_signature_rsa,
         payload_signature_ed25519,
         payload_signature_ml_dsa_87,
-        is_delta: args.delta_from.is_some(),
-        source_version: args.delta_from.clone(),
+        is_delta: delta_from_canon.is_some(),
+        source_version: delta_from_canon.clone(),
     };
 
     let channel_entry = catalog
@@ -720,8 +811,8 @@ fn cmd_publish(args: PublishArgs) -> Result<()> {
         });
 
     if let Some(ref min_ver_str) = args.min_version {
-        ReleaseVersion::parse(min_ver_str)?;
-        channel_entry.min_allowed_version = Some(min_ver_str.clone());
+        let parsed_min = ReleaseVersion::parse(min_ver_str)?;
+        channel_entry.min_allowed_version = Some(parsed_min.as_str().to_string());
     }
 
     if let Some(ref notes_url) = args.release_notes_url {
@@ -730,32 +821,25 @@ fn cmd_publish(args: PublishArgs) -> Result<()> {
             bail!("--release-notes-url must be a valid https:// URL without whitespace or control characters");
         }
     }
-    if let Some(ref src_ver) = args.delta_from {
+    if let Some(ref src_ver) = delta_from_canon {
         let parsed_src = ReleaseVersion::parse(src_ver)?;
         if parsed_src >= parsed_ver {
-            bail!(
-                "delta source version '{}' must be strictly less than target version '{}'",
-                src_ver,
-                args.version
-            );
+            bail!("delta source version '{src_ver}' must be strictly less than target version '{version}'");
         }
-        let release = channel_entry.releases.get_mut(&args.version).with_context(|| {
-            format!(
-                "cannot publish delta for '{channel_name}/{}' before publishing its full payload",
-                args.version
-            )
+        let release = channel_entry.releases.get_mut(&version).with_context(|| {
+            format!("cannot publish delta for '{channel_name}/{version}' before publishing its full payload")
         })?;
         release.delta_payloads.insert(src_ver.clone(), artifact);
     } else {
         let existing_deltas = channel_entry
             .releases
-            .get(&args.version)
+            .get(&version)
             .map(|r| r.delta_payloads.clone())
             .unwrap_or_default();
         channel_entry.releases.insert(
-            args.version.clone(),
+            version.clone(),
             ReleaseEntry {
-                version: args.version.clone(),
+                version: version.clone(),
                 published_at: now,
                 rollout_percentage: args.rollout_pct,
                 max_days_to_scatter: args.max_days_to_scatter,
@@ -770,7 +854,7 @@ fn cmd_publish(args: PublishArgs) -> Result<()> {
             Some(existing) => parsed_ver >= ReleaseVersion::parse(existing)?,
         };
         if should_promote {
-            channel_entry.latest_version = Some(args.version.clone());
+            channel_entry.latest_version = Some(version.clone());
         }
     }
 
@@ -793,10 +877,10 @@ fn cmd_publish(args: PublishArgs) -> Result<()> {
 
     println!(
         "Published {} payload '{}' for channel '{}' version {} (new epoch: {}, expires: {})",
-        if args.delta_from.is_some() { "delta" } else { "full" },
+        if delta_from_canon.is_some() { "delta" } else { "full" },
         filename,
         channel_name,
-        args.version,
+        version,
         catalog.epoch,
         catalog.expires_at.to_rfc3339()
     );
@@ -913,7 +997,10 @@ fn cmd_inspect(catalog_path: &Path) -> Result<()> {
     let envelope: SignedCatalogEnvelope = serde_json::from_str(&raw)?;
     let catalog: Catalog = serde_json::from_str(&envelope.catalog_json)?;
 
-    println!("Catalog: {}", catalog_path.display());
+    println!(
+        "Catalog: {} [UNVERIFIED — run verify-catalog before trusting]",
+        catalog_path.display()
+    );
     println!("  Schema:       v{}", catalog.schema_version);
     println!("  App ID:       {}", catalog.app_id);
     println!("  Board:        {}", catalog.board);
@@ -1010,7 +1097,7 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 }
 
 fn copy_atomic(src: &Path, dst: &Path) -> Result<()> {
-    if src.canonicalize().ok() == dst.canonicalize().ok() {
+    if matches!((src.canonicalize(), dst.canonicalize()), (Ok(a), Ok(b)) if a == b) {
         return Ok(());
     }
     let parent = dst
@@ -1168,8 +1255,18 @@ fn load_enterprise_verifying_keys(
     Ok((ed_vk, pqc_pk))
 }
 
-fn cmd_ent_keygen(out_dir: &Path) -> Result<()> {
+fn cmd_ent_keygen(out_dir: &Path, force: bool) -> Result<()> {
     fs::create_dir_all(out_dir)?;
+    refuse_overwrite_keys(
+        out_dir,
+        &[
+            "org-ed25519.key",
+            "org-ed25519.pub",
+            "org-mldsa87.key",
+            "org-mldsa87.pub",
+        ],
+        force,
+    )?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1219,7 +1316,7 @@ fn cmd_sign_enroll(
     if let Some(hours) = ttl_hours {
         let now = now_utc_whole_secs();
         payload.issued_at = now;
-        payload.expires_at = checked_expiry(now, hours)?;
+        payload.expires_at = checked_expiry_max(now, hours, MAX_ENROLL_TTL_SECS / 3600)?;
     }
 
     let (ed_sk, pqc_sk, pqc_pk) = load_enterprise_signing_keys(keys_dir)?;
@@ -1252,7 +1349,7 @@ fn cmd_sign_policy(
     if let Some(hours) = ttl_hours {
         let now = now_utc_whole_secs();
         payload.issued_at = now;
-        payload.expires_at = checked_expiry(now, hours)?;
+        payload.expires_at = checked_expiry_max(now, hours, MAX_POLICY_TTL_SECS / 3600)?;
     }
 
     let (ed_sk, pqc_sk, pqc_pk) = load_enterprise_signing_keys(keys_dir)?;
@@ -1383,5 +1480,52 @@ fn cmd_verify_envelope(args: VerifyEnvelopeArgs) -> Result<()> {
             a.payload.expires_at.to_rfc3339()
         ),
     }
+    Ok(())
+}
+
+struct VerifyReceiptArgs {
+    input: PathBuf,
+    device_pubkey: String,
+    expected_org: Option<String>,
+    expected_device_id: Option<String>,
+    expected_action_id: Option<String>,
+    expected_seq: Option<u64>,
+}
+
+fn load_device_ed25519_pubkey(spec: &str) -> Result<ed25519_dalek::VerifyingKey> {
+    let p = Path::new(spec);
+    if p.is_file() {
+        if let Ok(vk) = load_ed25519_verifying_key(p) {
+            return Ok(vk);
+        }
+        let text = fs::read_to_string(p).with_context(|| format!("failed to read device pubkey '{}'", p.display()))?;
+        return Ok(decode_ed25519_verifying_key_b64(&text)?);
+    }
+    Ok(decode_ed25519_verifying_key_b64(spec)?)
+}
+
+fn cmd_verify_receipt(args: VerifyReceiptArgs) -> Result<()> {
+    let device_vk = load_device_ed25519_pubkey(&args.device_pubkey)?;
+    let raw = fs::read_to_string(&args.input)
+        .with_context(|| format!("failed to read receipt '{}'", args.input.display()))?;
+    let wire = parse_action_receipt_wire(&raw).context("failed to parse titanium-receipt-v1 JSON")?;
+    let opts = ReceiptVerifyOptions {
+        expected_org_id: args.expected_org,
+        expected_device_id: args.expected_device_id,
+        expected_action_id: args.expected_action_id,
+        expected_action_seq: args.expected_seq,
+    };
+    let verified = verify_action_receipt(&wire, &device_vk, &opts)?;
+    println!(
+        "Receipt OK: schema={} org_id={} device_id={} action_id={} seq={} action={} status={:?} key_id={}",
+        verified.schema,
+        verified.org_id,
+        verified.device_id,
+        verified.action_id,
+        verified.action_seq,
+        verified.action.as_str(),
+        verified.status,
+        wire.device_key_id
+    );
     Ok(())
 }

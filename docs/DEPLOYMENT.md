@@ -109,8 +109,9 @@ sudo systemctl reload offutt-server
 docker build -t offutt-server:latest .
 docker run -d --name offutt \
   -p 8080:8080 \
+  -e OFFUTT_BIND_ADDR=0.0.0.0:8080 \
   -v /etc/offutt:/etc/offutt:ro \
-  -v /var/lib/offutt:/var/lib/offutt \
+  -v /var/lib/offutt:/var/lib/offutt:ro \
   offutt-server:latest
 ```
 
@@ -148,4 +149,8 @@ Terminate TLS on Nginx (OpenSSL 3.5+ / BoringSSL), Caddy, or Cloudflare Edge in 
 ssl_protocols TLSv1.3 TLSv1.2;
 ssl_ecdh_curve X25519MLKEM768:X25519:prime256v1;
 ssl_prefer_server_ciphers off;
+
+location = /metrics {
+    deny all;
+}
 ```
