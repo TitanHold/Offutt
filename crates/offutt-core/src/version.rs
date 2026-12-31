@@ -230,7 +230,7 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
-    #[kani::unwind(8)]
+    #[kani::unwind(10)]
     fn proof_downgrade_policy_total_order() {
         let a: [u64; 4] = kani::any();
         let b: [u64; 4] = kani::any();
@@ -245,7 +245,12 @@ mod kani_proofs {
         assert_eq!(ab, ba.reverse());
         if ab != Ordering::Greater && ba != Ordering::Greater {
             assert_eq!(ab, Ordering::Equal);
-            assert_eq!(strip_trailing_zeroes(&a), strip_trailing_zeroes(&b));
+            let sa = strip_trailing_zeroes(&a);
+            let sb = strip_trailing_zeroes(&b);
+            assert_eq!(sa.len(), sb.len());
+            for i in 0..sa.len() {
+                assert_eq!(sa[i], sb[i]);
+            }
         }
 
         // Transitivity
@@ -258,6 +263,11 @@ mod kani_proofs {
         // Trailing-zero equality invariant
         let a_padded = [a[0], a[1], a[2], a[3], 0, 0];
         assert_eq!(compare_version_segments(&a, &a_padded), Ordering::Equal);
-        assert_eq!(strip_trailing_zeroes(&a), strip_trailing_zeroes(&a_padded));
+        let sa = strip_trailing_zeroes(&a);
+        let sp = strip_trailing_zeroes(&a_padded);
+        assert_eq!(sa.len(), sp.len());
+        for i in 0..sa.len() {
+            assert_eq!(sa[i], sp[i]);
+        }
     }
 }
