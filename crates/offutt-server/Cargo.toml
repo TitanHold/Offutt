@@ -30,3 +30,6 @@ tracing-subscriber.workspace = true
 http-body-util.workspace = true
 rsa.workspace = true
 tower.workspace = true
+
+[lints]
+workspace = true

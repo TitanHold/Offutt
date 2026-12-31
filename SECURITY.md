@@ -13,6 +13,7 @@ Offutt assumes the **online HTTP serving host and CDN/object store may become co
   - Payload signatures (v2) bind each payload to its app ID, board, channel, target version and delta source version, so the online server cannot re-label an old payload as a newer release.
   - An offline-signed freshness statement (`epoch`, `expires_at`) rides on every Omaha response, including "noupdate", so TitaniumOS devices can reject stale or replayed answers without trusting the online server. A network attacker can still block update checks; that is indistinguishable from being offline.
 - **No Client Telemetry**: `offutt-server` does not retain IP addresses, machine IDs, user IDs, or persistent cookies.
+- **Rust Hardening & Supply-Chain Governance**: All workspace crates enforce `unsafe_code = "forbid"`, `[workspace.lints]` truncation/pointer guards, `cargo-deny`, `cargo-vet` (`google/rust-crate-audits`, Mozilla, Bytecode Alliance), `proptest` parser fuzzing, Miri (`-Zmiri-tree-borrows`), Kani bounded model checking, and `cargo-mutants` mutation gates — see [`docs/RUST_HARDENING_AND_VERIFICATION.md`](docs/RUST_HARDENING_AND_VERIFICATION.md).
 
 ## Reporting a Vulnerability
 

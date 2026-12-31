@@ -38,7 +38,10 @@ fn write_crau(path: &Path, manifest_len: u64, body: &[u8]) {
     bytes.extend_from_slice(&2u64.to_be_bytes());
     bytes.extend_from_slice(&manifest_len.to_be_bytes());
     bytes.extend_from_slice(&0u32.to_be_bytes());
-    bytes.extend(vec![0xA5u8; manifest_len as usize]);
+    bytes.extend(vec![
+        0xA5u8;
+        usize::try_from(manifest_len).expect("manifest_len fits usize")
+    ]);
     bytes.extend_from_slice(body);
     fs::write(path, bytes).unwrap();
 }
