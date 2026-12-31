@@ -230,6 +230,7 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
+    #[kani::unwind(8)]
     fn proof_downgrade_policy_total_order() {
         let a: [u64; 4] = kani::any();
         let b: [u64; 4] = kani::any();

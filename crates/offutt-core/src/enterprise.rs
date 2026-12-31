@@ -1895,6 +1895,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow PQC lattice crypto under Miri; verified natively")]
     fn enroll_policy_action_roundtrip_and_key_reordering() {
         with_large_stack(|| {
             let (ed_sk, ed_vk, pqc_pk, pqc_sk) = deterministic_keys();
@@ -1941,6 +1942,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow PQC lattice crypto under Miri; verified natively")]
     fn negative_security_checks_cover_all_downgrade_and_replay_vectors() {
         with_large_stack(|| {
             let (ed_sk, ed_vk, pqc_pk, pqc_sk) = deterministic_keys();
@@ -2159,6 +2161,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow PQC lattice crypto under Miri; verified natively")]
     fn cross_crate_deterministic_vectors_pin() {
         with_large_stack(|| {
             let (ed_sk, ed_vk, pqc_pk, pqc_sk) = deterministic_keys();
@@ -2259,6 +2262,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow PQC lattice crypto under Miri; verified natively")]
     fn sign_envelope_rejects_mismatched_mldsa87_keypair() {
         with_large_stack(|| {
             let (ed_sk, _ed_vk, _pqc_pk, pqc_sk) = deterministic_keys();
@@ -2274,6 +2278,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow PQC lattice crypto under Miri; verified natively")]
     fn sign_envelope_validates_ttl_after_whole_second_truncation() {
         with_large_stack(|| {
             let (ed_sk, ed_vk, pqc_pk, pqc_sk) = deterministic_keys();
