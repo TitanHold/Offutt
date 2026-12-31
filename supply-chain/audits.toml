@@ -1,4 +1,62 @@
 
 # cargo-vet audits file
 
-[audits]
+[[audits.ecdsa]]
+who = "Andrew D. Paolucci <andrew@titanhold.ca>"
+criteria = "safe-to-deploy"
+version = "0.17.1"
+notes = "Pure-Rust RustCrypto ECDSA traits/implementation (#![forbid(unsafe_code)]); 0 GitHub advisories verified 2026-12-31."
+
+[[audits.elliptic-curve]]
+who = "Andrew D. Paolucci <andrew@titanhold.ca>"
+criteria = "safe-to-deploy"
+version = "0.14.3"
+notes = "Pure-Rust RustCrypto elliptic-curve traits (#![deny(unsafe_code)], bounded repr(transparent) newtype casts only); 0 GitHub advisories verified 2026-12-31."
+
+[[audits.ff]]
+who = "Andrew D. Paolucci <andrew@titanhold.ca>"
+criteria = "safe-to-deploy"
+version = "0.14.0"
+notes = "Pure-Rust finite field traits (#![forbid(unsafe_code)]); 0 GitHub advisories verified 2026-12-31."
+
+[[audits.group]]
+who = "Andrew D. Paolucci <andrew@titanhold.ca>"
+criteria = "safe-to-deploy"
+version = "0.14.0"
+notes = "Pure-Rust elliptic-curve group traits (#![forbid(unsafe_code)]); 0 GitHub advisories verified 2026-12-31."
+
+[[audits.p384]]
+who = "Andrew D. Paolucci <andrew@titanhold.ca>"
+criteria = "safe-to-deploy"
+version = "0.14.0"
+notes = "Pure-Rust NIST P-384 (secp384r1) ECDSA + SHA-384 + PKCS#8/SEC1 (#![forbid(unsafe_code)]); 0 GitHub advisories verified 2026-12-31."
+
+[[audits.primefield]]
+who = "Andrew D. Paolucci <andrew@titanhold.ca>"
+criteria = "safe-to-deploy"
+version = "0.14.0"
+notes = "Pure-Rust prime-order field arithmetic (#![forbid(unsafe_code)]); 0 GitHub advisories verified 2026-12-31."
+
+[[audits.primeorder]]
+who = "Andrew D. Paolucci <andrew@titanhold.ca>"
+criteria = "safe-to-deploy"
+version = "0.14.0"
+notes = "Pure-Rust prime-order curve arithmetic (#![forbid(unsafe_code)]); 0 GitHub advisories verified 2026-12-31."
+
+[[audits.rfc6979]]
+who = "Andrew D. Paolucci <andrew@titanhold.ca>"
+criteria = "safe-to-deploy"
+version = "0.6.0"
+notes = "Pure-Rust deterministic ECDSA nonce generation per RFC 6979 (#![forbid(unsafe_code)]); 0 GitHub advisories verified 2026-12-31."
+
+[[audits.sec1]]
+who = "Andrew D. Paolucci <andrew@titanhold.ca>"
+criteria = "safe-to-deploy"
+version = "0.8.1"
+notes = "Pure-Rust SEC1 EC key/point encoding (#![forbid(unsafe_code)]); 0 GitHub advisories verified 2026-12-31."
+
+[[audits.wnaf]]
+who = "Andrew D. Paolucci <andrew@titanhold.ca>"
+criteria = "safe-to-deploy"
+version = "0.14.1"
+notes = "Pure-Rust w-NAF scalar representation (#![forbid(unsafe_code)]); 0 GitHub advisories verified 2026-12-31."

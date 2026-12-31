@@ -6,6 +6,7 @@ use quick_xml::{Reader, Writer};
 use sha2::{Digest, Sha256};
 
 use crate::catalog::{normalize_channel_name, Catalog, PayloadArtifact};
+use crate::crypto::SigningProfile;
 use crate::error::{OffuttError, Result};
 use crate::storage::StorageBackend;
 use crate::version::ReleaseVersion;
@@ -421,7 +422,9 @@ fn rollout_bucket(version: &str, cohort: &str) -> u8 {
 pub struct FreshnessAttrs {
     pub epoch: u64,
     pub expires_at_unix: i64,
-    pub signature_ed25519: String,
+    pub signing_profile: Option<SigningProfile>,
+    pub signature_ed25519: Option<String>,
+    pub signature_p384: Option<String>,
     pub signature_ml_dsa_87: String,
 }
 
@@ -430,7 +433,9 @@ impl FreshnessAttrs {
         Self {
             epoch: catalog.epoch,
             expires_at_unix: catalog.expires_at.timestamp(),
+            signing_profile: envelope.signing_profile,
             signature_ed25519: envelope.freshness_signature_ed25519.clone(),
+            signature_p384: envelope.freshness_signature_p384.clone(),
             signature_ml_dsa_87: envelope.freshness_signature_ml_dsa_87.clone(),
         }
     }
@@ -438,7 +443,15 @@ impl FreshnessAttrs {
     fn push_to(&self, el: &mut BytesStart<'_>, epoch: &str, expires: &str) {
         el.push_attribute(("OffuttEpoch", epoch));
         el.push_attribute(("OffuttExpires", expires));
-        el.push_attribute(("OffuttFreshnessEd25519", self.signature_ed25519.as_str()));
+        if let Some(profile) = self.signing_profile {
+            el.push_attribute(("OffuttProfile", profile.omaha_attr()));
+        }
+        if let Some(ref sig_ed) = self.signature_ed25519 {
+            el.push_attribute(("OffuttFreshnessEd25519", sig_ed.as_str()));
+        }
+        if let Some(ref sig_p384) = self.signature_p384 {
+            el.push_attribute(("OffuttFreshnessP384", sig_p384.as_str()));
+        }
         el.push_attribute(("OffuttFreshnessMlDsa87", self.signature_ml_dsa_87.as_str()));
     }
 }
@@ -551,7 +564,12 @@ pub fn render_omaha_response(
                 action.push_attribute(("MaxDaysToScatter", scatter.as_str()));
                 action.push_attribute(("DisablePayloadBackoff", "false"));
                 action.push_attribute(("OffuttSha512", dir.payload.sha512_b64.as_str()));
-                action.push_attribute(("OffuttSignatureEd25519", dir.payload.payload_signature_ed25519.as_str()));
+                if let Some(ref ed_sig) = dir.payload.payload_signature_ed25519 {
+                    action.push_attribute(("OffuttSignatureEd25519", ed_sig.as_str()));
+                }
+                if let Some(ref p384_sig) = dir.payload.payload_signature_p384 {
+                    action.push_attribute(("OffuttSignatureP384", p384_sig.as_str()));
+                }
                 action.push_attribute((
                     "OffuttSignatureMlDsa87",
                     dir.payload.payload_signature_ml_dsa_87.as_str(),
@@ -602,7 +620,8 @@ mod tests {
             sha512_hex: "0000512".into(),
             metadata_size: 4096,
             metadata_signature_rsa: "RSASIG_FULL".into(),
-            payload_signature_ed25519: "EDSIG_FULL".into(),
+            payload_signature_ed25519: Some("EDSIG_FULL".into()),
+            payload_signature_p384: None,
             payload_signature_ml_dsa_87: "PQCSIG_FULL".into(),
             is_delta: false,
             source_version: None,
@@ -616,7 +635,8 @@ mod tests {
             sha512_hex: "1111512".into(),
             metadata_size: 2048,
             metadata_signature_rsa: "RSASIG_DELTA".into(),
-            payload_signature_ed25519: "EDSIG_DELTA".into(),
+            payload_signature_ed25519: Some("EDSIG_DELTA".into()),
+            payload_signature_p384: None,
             payload_signature_ml_dsa_87: "PQCSIG_DELTA".into(),
             is_delta: true,
             source_version: Some("2026.12.04.0".into()),
@@ -779,5 +799,82 @@ mod tests {
             resolve_update(&cat, &req_bad_app, &storage, now),
             OmahaAppOutcome::UnknownApplication { .. }
         ));
+    }
+
+    #[test]
+    fn renders_omaha_attributes_for_p384_and_pure_pqc_profiles() {
+        use chrono::TimeZone;
+        let now = Utc.with_ymd_and_hms(2026, 12, 31, 12, 0, 0).unwrap();
+        let make_payload = |ed: Option<&str>, p384: Option<&str>| PayloadArtifact {
+            filename: "titaniumos-2026.12.05.0-full.bin".into(),
+            size: 1024,
+            sha256_b64: "AAAA".into(),
+            sha256_hex: "0000".into(),
+            sha512_b64: "AAAA512".into(),
+            sha512_hex: "0000512".into(),
+            metadata_size: 64,
+            metadata_signature_rsa: "RSASIG".into(),
+            payload_signature_ed25519: ed.map(str::to_string),
+            payload_signature_p384: p384.map(str::to_string),
+            payload_signature_ml_dsa_87: "PQCSIG".into(),
+            is_delta: false,
+            source_version: None,
+        };
+
+        let p384_fresh = FreshnessAttrs {
+            epoch: 9,
+            expires_at_unix: 1_800_000_000,
+            signing_profile: Some(SigningProfile::HybridP384MlDsa87),
+            signature_ed25519: None,
+            signature_p384: Some("FR_P384".into()),
+            signature_ml_dsa_87: "FR_PQC".into(),
+        };
+        let p384_dir = UpdateDirective {
+            app_id: DEFAULT_APP_ID.into(),
+            target_version: "2026.12.05.0".into(),
+            codebase_url: "https://offutt.ca/payloads/".into(),
+            payload: make_payload(None, Some("P384SIG")),
+            max_days_to_scatter: 7,
+            deadline: None,
+        };
+        let p384_xml = render_omaha_response(
+            &[OmahaAppOutcome::UpdateAvailable(Box::new(p384_dir))],
+            Some(&p384_fresh),
+            now,
+        )
+        .unwrap();
+        assert!(p384_xml.contains("OffuttProfile=\"ecdsa-p384+mldsa87\""));
+        assert!(p384_xml.contains("OffuttFreshnessP384=\"FR_P384\""));
+        assert!(p384_xml.contains("OffuttSignatureP384=\"P384SIG\""));
+        assert!(!p384_xml.contains("OffuttFreshnessEd25519"));
+        assert!(!p384_xml.contains("OffuttSignatureEd25519"));
+
+        let pure_fresh = FreshnessAttrs {
+            epoch: 10,
+            expires_at_unix: 1_800_000_000,
+            signing_profile: Some(SigningProfile::PureMlDsa87),
+            signature_ed25519: None,
+            signature_p384: None,
+            signature_ml_dsa_87: "FR_PQC".into(),
+        };
+        let pure_dir = UpdateDirective {
+            app_id: DEFAULT_APP_ID.into(),
+            target_version: "2026.12.05.0".into(),
+            codebase_url: "https://offutt.ca/payloads/".into(),
+            payload: make_payload(None, None),
+            max_days_to_scatter: 7,
+            deadline: None,
+        };
+        let pure_xml = render_omaha_response(
+            &[OmahaAppOutcome::UpdateAvailable(Box::new(pure_dir))],
+            Some(&pure_fresh),
+            now,
+        )
+        .unwrap();
+        assert!(pure_xml.contains("OffuttProfile=\"mldsa87\""));
+        assert!(pure_xml.contains("OffuttFreshnessMlDsa87=\"FR_PQC\""));
+        assert!(pure_xml.contains("OffuttSignatureMlDsa87=\"PQCSIG\""));
+        assert!(!pure_xml.contains("Ed25519"));
+        assert!(!pure_xml.contains("P384"));
     }
 }

@@ -1,6 +1,8 @@
+use std::fmt;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
+use std::str::FromStr;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -8,15 +10,76 @@ use ed25519_dalek::pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePrivateKey, 
 use ed25519_dalek::{Signature as Ed25519Signature, Signer, SigningKey, VerifyingKey};
 use fips204::ml_dsa_87;
 use fips204::traits::{SerDes, Signer as MlDsaSigner, Verifier as MlDsaVerifier};
+use p384::ecdsa::signature::Verifier as P384Verifier;
+pub use p384::ecdsa::{Signature as P384Signature, SigningKey as P384SigningKey, VerifyingKey as P384VerifyingKey};
+use p384::elliptic_curve::Generate;
+use p384::pkcs8::{
+    DecodePrivateKey as P384DecodePrivateKey, DecodePublicKey as P384DecodePublicKey,
+    EncodePrivateKey as P384EncodePrivateKey, EncodePublicKey as P384EncodePublicKey, LineEnding as P384LineEnding,
+};
 use rsa::pkcs1::{DecodeRsaPrivateKey, DecodeRsaPublicKey};
 use rsa::pkcs8::LineEnding;
 use rsa::traits::PublicKeyParts;
 use rsa::{Pkcs1v15Sign, PrivateKey as RsaPrivateKey, PublicKey as RsaPublicKey};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use crate::error::{OffuttError, Result};
+
+/// Cryptographic signing/verification profile for Offutt catalogs, Omaha responses,
+/// and TitaniumOS enterprise envelopes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SigningProfile {
+    /// Backward-compatible v1/v2 hybrid: Ed25519 + NIST FIPS 204 ML-DSA-87.
+    #[default]
+    #[serde(rename = "hybrid_ed25519_mldsa87", alias = "ed25519+mldsa87")]
+    HybridEd25519MlDsa87,
+    /// CNSA-aligned interim hybrid: ECDSA P-384 (SHA-384) + NIST FIPS 204 ML-DSA-87.
+    #[serde(rename = "hybrid_p384_mldsa87", alias = "ecdsa-p384+mldsa87")]
+    HybridP384MlDsa87,
+    /// Post-2027 strict pure-PQC mode: NIST FIPS 204 ML-DSA-87 only (zero classical curves).
+    #[serde(rename = "pure_mldsa87", alias = "mldsa87")]
+    PureMlDsa87,
+}
+
+impl SigningProfile {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HybridEd25519MlDsa87 => "hybrid_ed25519_mldsa87",
+            Self::HybridP384MlDsa87 => "hybrid_p384_mldsa87",
+            Self::PureMlDsa87 => "pure_mldsa87",
+        }
+    }
+
+    pub const fn omaha_attr(self) -> &'static str {
+        match self {
+            Self::HybridEd25519MlDsa87 => "ed25519+mldsa87",
+            Self::HybridP384MlDsa87 => "ecdsa-p384+mldsa87",
+            Self::PureMlDsa87 => "mldsa87",
+        }
+    }
+}
+
+impl fmt::Display for SigningProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SigningProfile {
+    type Err = OffuttError;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "hybrid_ed25519_mldsa87" | "hybrid-ed25519-mldsa87" | "ed25519+mldsa87" => Ok(Self::HybridEd25519MlDsa87),
+            "hybrid_p384_mldsa87" | "hybrid-p384-mldsa87" | "ecdsa-p384+mldsa87" => Ok(Self::HybridP384MlDsa87),
+            "pure_mldsa87" | "pure-mldsa87" | "mldsa87" => Ok(Self::PureMlDsa87),
+            other => Err(OffuttError::Crypto(format!("unknown signing profile '{other}'"))),
+        }
+    }
+}
 
 const PAYLOAD_SIG_DOMAIN: &[u8] = b"offutt-payload-v1:";
 const PAYLOAD_PQC_SIG_DOMAIN: &[u8] = b"offutt-payload-pqc-v1:";
@@ -97,6 +160,92 @@ pub fn verify_ed25519_b64(verifying_key: &VerifyingKey, data: &[u8], signature_b
     verifying_key
         .verify_strict(data, &sig)
         .map_err(|e| OffuttError::InvalidSignature(format!("Ed25519 verification failed: {e}")))
+}
+
+// --- CNSA-Aligned Classical Bridge: ECDSA P-384 + SHA-384 ---
+
+pub const P384_SEC1_UNCOMPRESSED_LEN: usize = 97;
+pub const P384_RAW_SIGNATURE_LEN: usize = 96;
+
+pub fn generate_p384_keypair() -> (P384SigningKey, P384VerifyingKey) {
+    let signing_key = P384SigningKey::generate();
+    let verifying_key = *signing_key.verifying_key();
+    (signing_key, verifying_key)
+}
+
+pub fn save_p384_keys(signing_key: &P384SigningKey, private_path: &Path, public_path: &Path) -> Result<()> {
+    let priv_pem = P384EncodePrivateKey::to_pkcs8_pem(signing_key, P384LineEnding::LF)
+        .map_err(|e| OffuttError::Crypto(format!("failed to encode P-384 private key: {e}")))?;
+    let pub_pem = P384EncodePublicKey::to_public_key_pem(signing_key.verifying_key(), P384LineEnding::LF)
+        .map_err(|e| OffuttError::Crypto(format!("failed to encode P-384 public key: {e}")))?;
+
+    write_secret_file(private_path, priv_pem.as_bytes())?;
+    write_public_file(public_path, pub_pem.as_bytes())?;
+    Ok(())
+}
+
+pub fn load_p384_signing_key(path: &Path) -> Result<P384SigningKey> {
+    let pem = Zeroizing::new(fs::read_to_string(path)?);
+    P384DecodePrivateKey::from_pkcs8_pem(&pem)
+        .map_err(|e| OffuttError::Crypto(format!("failed to parse P-384 private key: {e}")))
+}
+
+pub fn load_p384_verifying_key(path: &Path) -> Result<P384VerifyingKey> {
+    let pem = fs::read_to_string(path)?;
+    P384DecodePublicKey::from_public_key_pem(&pem)
+        .map_err(|e| OffuttError::Crypto(format!("failed to parse P-384 public key: {e}")))
+}
+
+pub fn p384_pubkey_to_sec1_bytes(verifying_key: &P384VerifyingKey) -> [u8; P384_SEC1_UNCOMPRESSED_LEN] {
+    let point = verifying_key.to_sec1_point(false);
+    let mut out = [0u8; P384_SEC1_UNCOMPRESSED_LEN];
+    out.copy_from_slice(point.as_bytes());
+    out
+}
+
+pub fn p384_pubkey_to_b64(verifying_key: &P384VerifyingKey) -> String {
+    BASE64.encode(p384_pubkey_to_sec1_bytes(verifying_key))
+}
+
+pub fn decode_p384_verifying_key_b64(b64: &str) -> Result<P384VerifyingKey> {
+    let raw = BASE64
+        .decode(b64.trim())
+        .map_err(|e| OffuttError::InvalidEnvelope(format!("invalid P-384 pubkey b64: {e}")))?;
+    if raw.len() != P384_SEC1_UNCOMPRESSED_LEN || raw[0] != 0x04 {
+        return Err(OffuttError::InvalidEnvelope(format!(
+            "P-384 pubkey must decode to {P384_SEC1_UNCOMPRESSED_LEN}-byte uncompressed SEC1 point (0x04 || X || Y)"
+        )));
+    }
+    P384VerifyingKey::from_sec1_bytes(&raw)
+        .map_err(|e| OffuttError::InvalidEnvelope(format!("invalid P-384 verifying key bytes: {e}")))
+}
+
+pub fn p384_key_id(verifying_key: &P384VerifyingKey) -> String {
+    let sec1 = p384_pubkey_to_sec1_bytes(verifying_key);
+    let digest = Sha256::digest(sec1);
+    hex::encode(&digest[..8])
+}
+
+pub fn sign_p384_b64(signing_key: &P384SigningKey, data: &[u8]) -> String {
+    let sig: P384Signature = signing_key.sign(data);
+    BASE64.encode(sig.to_bytes())
+}
+
+pub fn verify_p384_b64(verifying_key: &P384VerifyingKey, data: &[u8], signature_b64: &str) -> Result<()> {
+    let raw = BASE64
+        .decode(signature_b64.trim())
+        .map_err(|e| OffuttError::InvalidSignature(format!("invalid P-384 base64 signature: {e}")))?;
+    if raw.len() != P384_RAW_SIGNATURE_LEN {
+        return Err(OffuttError::InvalidSignature(format!(
+            "invalid P-384 signature length (expected {P384_RAW_SIGNATURE_LEN} bytes IEEE P1363 r||s, got {})",
+            raw.len()
+        )));
+    }
+    let sig = P384Signature::from_slice(&raw)
+        .map_err(|e| OffuttError::InvalidSignature(format!("invalid P-384 signature: {e}")))?;
+    verifying_key
+        .verify(data, &sig)
+        .map_err(|e| OffuttError::InvalidSignature(format!("P-384 verification failed: {e}")))
 }
 
 // --- Post-Quantum NIST FIPS 204 ML-DSA-87 (Security Level 5) ---
@@ -407,6 +556,16 @@ pub fn verify_payload_ed25519(verifying_key: &VerifyingKey, digest: &FileDigest,
     verify_ed25519_b64(verifying_key, &msg, signature_b64)
 }
 
+pub fn sign_payload_p384(signing_key: &P384SigningKey, digest: &FileDigest) -> String {
+    let msg = payload_signing_message(digest);
+    sign_p384_b64(signing_key, &msg)
+}
+
+pub fn verify_payload_p384(verifying_key: &P384VerifyingKey, digest: &FileDigest, signature_b64: &str) -> Result<()> {
+    let msg = payload_signing_message(digest);
+    verify_p384_b64(verifying_key, &msg, signature_b64)
+}
+
 pub fn sign_payload_mldsa87(private_key: &ml_dsa_87::PrivateKey, digest: &FileDigest) -> Result<String> {
     let msg = payload_pqc_signing_message(digest);
     sign_mldsa87_b64(private_key, &msg, PAYLOAD_MLDSA_CONTEXT)
@@ -517,6 +676,25 @@ pub fn verify_bound_payload_ed25519(
 ) -> Result<()> {
     let msg = bound_payload_signing_message(digest, binding)?;
     verify_ed25519_b64(verifying_key, &msg, signature_b64)
+}
+
+pub fn sign_bound_payload_p384(
+    signing_key: &P384SigningKey,
+    digest: &FileDigest,
+    binding: &PayloadBinding,
+) -> Result<String> {
+    let msg = bound_payload_signing_message(digest, binding)?;
+    Ok(sign_p384_b64(signing_key, &msg))
+}
+
+pub fn verify_bound_payload_p384(
+    verifying_key: &P384VerifyingKey,
+    digest: &FileDigest,
+    binding: &PayloadBinding,
+    signature_b64: &str,
+) -> Result<()> {
+    let msg = bound_payload_signing_message(digest, binding)?;
+    verify_p384_b64(verifying_key, &msg, signature_b64)
 }
 
 pub fn sign_bound_payload_mldsa87(
@@ -667,12 +845,117 @@ mod tests {
     use std::io::Write;
 
     #[test]
+    #[cfg_attr(miri, ignore = "OsRng asymmetric keygen under Miri; verified natively")]
     fn ed25519_sign_verify_roundtrip() {
         let (sk, vk) = generate_ed25519_keypair();
         let msg = b"titaniumos-offutt-catalog-v2";
         let sig = sign_ed25519_b64(&sk, msg);
         verify_ed25519_b64(&vk, msg, &sig).unwrap();
         assert!(verify_ed25519_b64(&vk, b"tampered", &sig).is_err());
+    }
+
+    #[test]
+    fn signing_profile_parsing_and_serialization() {
+        assert_eq!(SigningProfile::default(), SigningProfile::HybridEd25519MlDsa87);
+        assert_eq!(
+            "hybrid_p384_mldsa87".parse::<SigningProfile>().unwrap(),
+            SigningProfile::HybridP384MlDsa87
+        );
+        assert_eq!(
+            "ecdsa-p384+mldsa87".parse::<SigningProfile>().unwrap(),
+            SigningProfile::HybridP384MlDsa87
+        );
+        assert_eq!(
+            "pure_mldsa87".parse::<SigningProfile>().unwrap(),
+            SigningProfile::PureMlDsa87
+        );
+        assert_eq!(
+            "mldsa87".parse::<SigningProfile>().unwrap(),
+            SigningProfile::PureMlDsa87
+        );
+        assert_eq!(
+            serde_json::from_str::<SigningProfile>("\"ecdsa-p384+mldsa87\"").unwrap(),
+            SigningProfile::HybridP384MlDsa87
+        );
+        assert_eq!(
+            serde_json::to_string(&SigningProfile::HybridP384MlDsa87).unwrap(),
+            "\"hybrid_p384_mldsa87\""
+        );
+        assert_eq!(SigningProfile::HybridP384MlDsa87.omaha_attr(), "ecdsa-p384+mldsa87");
+        assert_eq!(SigningProfile::PureMlDsa87.omaha_attr(), "mldsa87");
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "slow P-384 scalar arithmetic under Miri; verified natively")]
+    fn p384_rfc6979_sha384_vector_and_sec1_encoding() {
+        let sk_bytes = hex::decode(
+            "6b9d3dad2e1b8c1c05b19875b6659f4de23c3b667bf297ba9aa47740787137d896d5724e4c70a825f872c9ea60d2edf5",
+        )
+        .unwrap();
+        let sk = P384SigningKey::from_slice(&sk_bytes).unwrap();
+        let vk = *sk.verifying_key();
+
+        let sig_b64 = sign_p384_b64(&sk, b"sample");
+        let sig_raw = BASE64.decode(&sig_b64).unwrap();
+        assert_eq!(sig_raw.len(), 96);
+        assert_eq!(
+            hex::encode(&sig_raw),
+            "94edbb92a5ecb8aad4736e56c691916b3f88140666ce9fa73d64c4ea95ad133c81a648152e44acf96e36dd1e80fabe46\
+99ef4aeb15f178cea1fe40db2603138f130e740a19624526203b6351d0a3a94fa329c145786e679e7b82c71a38628ac8"
+        );
+        verify_p384_b64(&vk, b"sample", &sig_b64).unwrap();
+        assert!(verify_p384_b64(&vk, b"tampered", &sig_b64).is_err());
+
+        let sec1 = p384_pubkey_to_sec1_bytes(&vk);
+        assert_eq!(sec1.len(), 97);
+        assert_eq!(sec1[0], 0x04);
+        let b64 = p384_pubkey_to_b64(&vk);
+        let decoded = decode_p384_verifying_key_b64(&b64).unwrap();
+        assert_eq!(p384_key_id(&vk), p384_key_id(&decoded));
+
+        // Reject compressed 49-byte SEC1 key
+        let compressed_b64 = BASE64.encode(vk.to_sec1_point(true).as_bytes());
+        assert!(decode_p384_verifying_key_b64(&compressed_b64).is_err());
+        // Reject malformed 95-byte or zeroed 96-byte signature
+        assert!(verify_p384_b64(&vk, b"sample", &BASE64.encode([0u8; 95])).is_err());
+        assert!(verify_p384_b64(&vk, b"sample", &BASE64.encode([0u8; 96])).is_err());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn p384_pem_roundtrip_and_bound_payload() {
+        let (sk, vk) = generate_p384_keypair();
+        let dir = std::env::temp_dir().join(format!("offutt-p384-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let priv_path = dir.join("offutt-p384.key");
+        let pub_path = dir.join("offutt-p384.pub");
+
+        save_p384_keys(&sk, &priv_path, &pub_path).unwrap();
+        let loaded_sk = load_p384_signing_key(&priv_path).unwrap();
+        let loaded_pk = load_p384_verifying_key(&pub_path).unwrap();
+        assert_eq!(p384_key_id(&vk), p384_key_id(&loaded_pk));
+
+        let digest = FileDigest {
+            sha256_bytes: [7u8; 32],
+            sha512_bytes: [9u8; 64],
+            sha256_hex: String::new(),
+            sha256_b64: String::new(),
+            sha512_hex: String::new(),
+            sha512_b64: String::new(),
+            size: 4096,
+        };
+        let binding = PayloadBinding::new(
+            "{717a4105-a3d6-46e2-9e41-717a41050001}",
+            "AMD64-Titanium",
+            "Alpha-Channel",
+            "2026.12.10.1",
+            None,
+        );
+        let sig = sign_bound_payload_p384(&loaded_sk, &digest, &binding).unwrap();
+        verify_bound_payload_p384(&loaded_pk, &digest, &binding, &sig).unwrap();
+        assert!(verify_payload_p384(&loaded_pk, &digest, &sig).is_err());
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -699,6 +982,16 @@ mod tests {
     }
 
     #[test]
+    fn p384_wire_decoders_reject_malformed_inputs() {
+        assert!(decode_p384_verifying_key_b64(&BASE64.encode([0x02u8; 49])).is_err());
+        assert!(decode_p384_verifying_key_b64(&BASE64.encode([0x02u8; 97])).is_err());
+        assert!(decode_p384_verifying_key_b64("not-valid-base64!").is_err());
+        assert_eq!(P384_SEC1_UNCOMPRESSED_LEN, 97);
+        assert_eq!(P384_RAW_SIGNATURE_LEN, 96);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "slow asymmetric/PQC crypto under Miri; verified natively")]
     fn bound_payload_signatures_reject_relabelled_identity() {
         let (ed_sk, ed_vk) = generate_ed25519_keypair();
         let (pqc_pk, pqc_sk) = ml_dsa_87::try_keygen().unwrap();

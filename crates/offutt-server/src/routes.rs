@@ -19,7 +19,7 @@ use offutt_core::catalog::{normalize_channel_name, ReleaseEntry};
 use offutt_core::omaha::{
     parse_omaha_request_with_limit, render_omaha_response, resolve_update, FreshnessAttrs, OmahaAppOutcome,
 };
-use offutt_core::{validate_payload_filename, OffuttError, StorageBackend};
+use offutt_core::{validate_payload_filename, OffuttError, SigningProfile, StorageBackend};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -32,13 +32,17 @@ use crate::state::{find_payload_in_catalog, AppState};
 #[derive(Serialize)]
 struct ChannelsSummaryResponse {
     schema_version: u32,
+    signing_profile: SigningProfile,
     epoch: u64,
     app_id: String,
     board: String,
     generated_at: String,
     expires_at: String,
     expired: bool,
-    key_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    p384_key_id: Option<String>,
     pqc_key_id: String,
     channels: BTreeMap<String, ChannelSummary>,
 }
@@ -54,14 +58,21 @@ struct ChannelSummary {
 #[derive(Serialize)]
 struct ChannelLatestResponse {
     channel: String,
+    signing_profile: SigningProfile,
     epoch: u64,
     app_id: String,
     board: String,
     expires_at: String,
     expired: bool,
-    key_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    p384_key_id: Option<String>,
     pqc_key_id: String,
-    catalog_signature_ed25519: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    catalog_signature_ed25519: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    catalog_signature_p384: Option<String>,
     catalog_signature_ml_dsa_87: String,
     codebase_url: String,
     release: ReleaseEntry,
@@ -207,6 +218,7 @@ async fn handle_list_channels(State(state): State<AppState>) -> Response {
 
     let resp = ChannelsSummaryResponse {
         schema_version: loaded.catalog.schema_version,
+        signing_profile: loaded.envelope.effective_profile(),
         epoch: loaded.catalog.epoch,
         app_id: loaded.catalog.app_id.clone(),
         board: loaded.catalog.board.clone(),
@@ -214,6 +226,7 @@ async fn handle_list_channels(State(state): State<AppState>) -> Response {
         expires_at: loaded.catalog.expires_at.to_rfc3339(),
         expired: now > loaded.catalog.expires_at,
         key_id: loaded.envelope.key_id.clone(),
+        p384_key_id: loaded.envelope.p384_key_id.clone(),
         pqc_key_id: loaded.envelope.pqc_key_id.clone(),
         channels,
     };
@@ -271,14 +284,17 @@ async fn handle_channel_latest(State(state): State<AppState>, Path(channel_param
 
     let resp = ChannelLatestResponse {
         channel: channel.name.clone(),
+        signing_profile: loaded.envelope.effective_profile(),
         epoch: loaded.catalog.epoch,
         app_id: loaded.catalog.app_id.clone(),
         board: loaded.catalog.board.clone(),
         expires_at: loaded.catalog.expires_at.to_rfc3339(),
         expired,
         key_id: loaded.envelope.key_id.clone(),
+        p384_key_id: loaded.envelope.p384_key_id.clone(),
         pqc_key_id: loaded.envelope.pqc_key_id.clone(),
         catalog_signature_ed25519: loaded.envelope.signature_ed25519.clone(),
+        catalog_signature_p384: loaded.envelope.signature_p384.clone(),
         catalog_signature_ml_dsa_87: loaded.envelope.signature_ml_dsa_87.clone(),
         codebase_url: state.storage.codebase_url(),
         release: release.clone(),

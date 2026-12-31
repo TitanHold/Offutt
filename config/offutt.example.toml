@@ -7,8 +7,13 @@ public_base_url = "https://offutt.ca"
 
 [catalog]
 path = "/var/lib/offutt/catalog.json"
+# Provide the classical key matching your signing profile (Ed25519 for legacy v1/v2,
+# ECDSA P-384 for CNSA-aligned hybrid), or omit both when enforcing pure ML-DSA-87.
 ed25519_pubkey_path = "/etc/offutt/offutt-ed25519.pub"
+# p384_pubkey_path = "/etc/offutt/offutt-p384.pub"
 ml_dsa_87_pubkey_path = "/etc/offutt/offutt-mldsa87.pub"
+# Optional strict policy allowlist (or set OFFUTT_ALLOWED_PROFILES):
+# allowed_profiles = ["hybrid_p384_mldsa87", "pure_mldsa87"]
 
 [storage]
 # Supported backends: "local" or "s3" (compatible with Cloudflare R2 & S3)

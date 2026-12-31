@@ -8,7 +8,8 @@ use chrono::{DateTime, Utc};
 use ed25519_dalek::VerifyingKey;
 use fips204::ml_dsa_87;
 use offutt_core::catalog::{
-    validate_catalog_progression, verify_and_decode_with_options, Catalog, PayloadArtifact, SignedCatalogEnvelope,
+    validate_catalog_progression, verify_and_decode_with_profile, Catalog, CatalogVerifyingKeys, PayloadArtifact,
+    SignedCatalogEnvelope,
 };
 use offutt_core::StorageBackend;
 use tokio::sync::RwLock;
@@ -34,8 +35,7 @@ pub struct ServerMetrics {
 pub struct AppState {
     pub catalog: Arc<RwLock<LoadedCatalog>>,
     pub storage: StorageBackend,
-    pub verifying_key: VerifyingKey,
-    pub pqc_verifying_key: ml_dsa_87::PublicKey,
+    pub verifying_keys: CatalogVerifyingKeys,
     pub enforce_catalog_expiry: bool,
     pub max_omaha_body_bytes: usize,
     pub metrics_bearer_token: Option<String>,
@@ -51,11 +51,26 @@ impl AppState {
         enforce_catalog_expiry: bool,
         max_omaha_body_bytes: usize,
     ) -> Self {
+        Self::new_with_keys(
+            loaded,
+            storage,
+            CatalogVerifyingKeys::hybrid_ed25519(verifying_key, pqc_verifying_key),
+            enforce_catalog_expiry,
+            max_omaha_body_bytes,
+        )
+    }
+
+    pub fn new_with_keys(
+        loaded: LoadedCatalog,
+        storage: StorageBackend,
+        verifying_keys: CatalogVerifyingKeys,
+        enforce_catalog_expiry: bool,
+        max_omaha_body_bytes: usize,
+    ) -> Self {
         Self {
             catalog: Arc::new(RwLock::new(loaded)),
             storage,
-            verifying_key,
-            pqc_verifying_key,
+            verifying_keys,
             enforce_catalog_expiry,
             max_omaha_body_bytes,
             metrics_bearer_token: None,
@@ -78,11 +93,10 @@ impl AppState {
     pub async fn reload_catalog(&self, catalog_path: &Path) -> Result<u64> {
         let now = Utc::now();
         let path_owned = catalog_path.to_path_buf();
-        let vk = self.verifying_key;
-        let pqc_vk = self.pqc_verifying_key.clone();
+        let keys = self.verifying_keys.clone();
         let enforce_expiry = self.enforce_catalog_expiry;
         let load_res = tokio::task::spawn_blocking(move || {
-            load_and_verify_catalog(&path_owned, &vk, &pqc_vk, now, enforce_expiry)
+            load_and_verify_catalog_with_keys(&path_owned, &keys, now, enforce_expiry)
         })
         .await
         .context("catalog reload worker panicked")?;
@@ -121,10 +135,9 @@ impl AppState {
     }
 }
 
-pub fn load_and_verify_catalog(
+pub fn load_and_verify_catalog_with_keys(
     catalog_path: &Path,
-    verifying_key: &VerifyingKey,
-    pqc_verifying_key: &ml_dsa_87::PublicKey,
+    verifying_keys: &CatalogVerifyingKeys,
     now: DateTime<Utc>,
     enforce_expiry: bool,
 ) -> Result<LoadedCatalog> {
@@ -132,13 +145,24 @@ pub fn load_and_verify_catalog(
         .with_context(|| format!("failed to read catalog '{}'", catalog_path.display()))?;
     let envelope: SignedCatalogEnvelope = serde_json::from_str(&raw)
         .with_context(|| format!("failed to parse catalog JSON '{}'", catalog_path.display()))?;
-    let catalog = verify_and_decode_with_options(&envelope, verifying_key, pqc_verifying_key, now, !enforce_expiry)
+    let catalog = verify_and_decode_with_profile(&envelope, verifying_keys, now, !enforce_expiry)
         .with_context(|| format!("catalog verification failed for '{}'", catalog_path.display()))?;
     Ok(LoadedCatalog {
         envelope,
         catalog,
         loaded_at: now,
     })
+}
+
+pub fn load_and_verify_catalog(
+    catalog_path: &Path,
+    verifying_key: &VerifyingKey,
+    pqc_verifying_key: &ml_dsa_87::PublicKey,
+    now: DateTime<Utc>,
+    enforce_expiry: bool,
+) -> Result<LoadedCatalog> {
+    let keys = CatalogVerifyingKeys::hybrid_ed25519(*verifying_key, pqc_verifying_key.clone());
+    load_and_verify_catalog_with_keys(catalog_path, &keys, now, enforce_expiry)
 }
 
 pub fn find_payload_in_catalog<'a>(catalog: &'a Catalog, filename: &str) -> Option<&'a PayloadArtifact> {

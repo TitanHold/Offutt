@@ -9,8 +9,9 @@ use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
 use crate::crypto::{
-    ed25519_key_id, freshness_message, mldsa87_key_id, sign_ed25519_b64, sign_mldsa87_b64, verify_ed25519_b64,
-    verify_mldsa87_b64, verify_mldsa87_keypair, CATALOG_MLDSA_CONTEXT, FRESHNESS_MLDSA_CONTEXT,
+    ed25519_key_id, freshness_message, mldsa87_key_id, p384_key_id, sign_ed25519_b64, sign_mldsa87_b64, sign_p384_b64,
+    verify_ed25519_b64, verify_mldsa87_b64, verify_mldsa87_keypair, verify_p384_b64, P384SigningKey, P384VerifyingKey,
+    SigningProfile, CATALOG_MLDSA_CONTEXT, FRESHNESS_MLDSA_CONTEXT, P384_RAW_SIGNATURE_LEN,
 };
 use crate::error::{OffuttError, Result};
 use crate::storage::validate_payload_filename;
@@ -68,7 +69,10 @@ pub struct PayloadArtifact {
     pub sha512_hex: String,
     pub metadata_size: u64,
     pub metadata_signature_rsa: String,
-    pub payload_signature_ed25519: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_signature_ed25519: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_signature_p384: Option<String>,
     pub payload_signature_ml_dsa_87: String,
     pub is_delta: bool,
     pub source_version: Option<String>,
@@ -77,14 +81,32 @@ pub struct PayloadArtifact {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SignedCatalogEnvelope {
     pub catalog_json: String,
-    pub signature_ed25519: String,
-    pub key_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_profile: Option<SigningProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_ed25519: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_p384: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p384_key_id: Option<String>,
     pub signature_ml_dsa_87: String,
     pub pqc_key_id: String,
     /// Ed25519 over `crypto::freshness_message(app_id, board, epoch, expires_at)`.
-    pub freshness_signature_ed25519: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freshness_signature_ed25519: Option<String>,
+    /// ECDSA P-384 (SHA-384) over `crypto::freshness_message(app_id, board, epoch, expires_at)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freshness_signature_p384: Option<String>,
     /// ML-DSA-87 (context `offutt-freshness-v1`) over the same message.
     pub freshness_signature_ml_dsa_87: String,
+}
+
+impl SignedCatalogEnvelope {
+    pub fn effective_profile(&self) -> SigningProfile {
+        self.signing_profile.unwrap_or(SigningProfile::HybridEd25519MlDsa87)
+    }
 }
 
 impl Catalog {
@@ -314,18 +336,35 @@ fn validate_payload_artifact(
             rsa_sig.len()
         )));
     }
-    let ed_sig = BASE64.decode(artifact.payload_signature_ed25519.trim()).map_err(|e| {
-        OffuttError::InvalidCatalog(format!(
-            "payload '{}' has invalid payload_signature_ed25519 Base64: {e}",
-            artifact.filename
-        ))
-    })?;
-    if ed_sig.len() != 64 {
-        return Err(OffuttError::InvalidCatalog(format!(
-            "payload '{}' payload_signature_ed25519 decoded length {} != 64 bytes",
-            artifact.filename,
-            ed_sig.len()
-        )));
+    if let Some(ref ed_sig_b64) = artifact.payload_signature_ed25519 {
+        let ed_sig = BASE64.decode(ed_sig_b64.trim()).map_err(|e| {
+            OffuttError::InvalidCatalog(format!(
+                "payload '{}' has invalid payload_signature_ed25519 Base64: {e}",
+                artifact.filename
+            ))
+        })?;
+        if ed_sig.len() != 64 {
+            return Err(OffuttError::InvalidCatalog(format!(
+                "payload '{}' payload_signature_ed25519 decoded length {} != 64 bytes",
+                artifact.filename,
+                ed_sig.len()
+            )));
+        }
+    }
+    if let Some(ref p384_sig_b64) = artifact.payload_signature_p384 {
+        let p384_sig = BASE64.decode(p384_sig_b64.trim()).map_err(|e| {
+            OffuttError::InvalidCatalog(format!(
+                "payload '{}' has invalid payload_signature_p384 Base64: {e}",
+                artifact.filename
+            ))
+        })?;
+        if p384_sig.len() != P384_RAW_SIGNATURE_LEN {
+            return Err(OffuttError::InvalidCatalog(format!(
+                "payload '{}' payload_signature_p384 decoded length {} != {P384_RAW_SIGNATURE_LEN} bytes",
+                artifact.filename,
+                p384_sig.len()
+            )));
+        }
     }
     let pqc_sig = BASE64
         .decode(artifact.payload_signature_ml_dsa_87.trim())
@@ -346,31 +385,220 @@ fn validate_payload_artifact(
     Ok(())
 }
 
+pub enum CatalogSigningKeys<'a> {
+    HybridEd25519MlDsa87 {
+        ed25519: &'a SigningKey,
+        mldsa87_priv: &'a ml_dsa_87::PrivateKey,
+        mldsa87_pub: &'a ml_dsa_87::PublicKey,
+    },
+    HybridP384MlDsa87 {
+        p384: &'a P384SigningKey,
+        mldsa87_priv: &'a ml_dsa_87::PrivateKey,
+        mldsa87_pub: &'a ml_dsa_87::PublicKey,
+    },
+    PureMlDsa87 {
+        mldsa87_priv: &'a ml_dsa_87::PrivateKey,
+        mldsa87_pub: &'a ml_dsa_87::PublicKey,
+    },
+}
+
+impl<'a> CatalogSigningKeys<'a> {
+    pub fn profile(&self) -> SigningProfile {
+        match self {
+            Self::HybridEd25519MlDsa87 { .. } => SigningProfile::HybridEd25519MlDsa87,
+            Self::HybridP384MlDsa87 { .. } => SigningProfile::HybridP384MlDsa87,
+            Self::PureMlDsa87 { .. } => SigningProfile::PureMlDsa87,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct CatalogVerifyingKeys {
+    pub ed25519: Option<VerifyingKey>,
+    pub p384: Option<P384VerifyingKey>,
+    pub mldsa87: ml_dsa_87::PublicKey,
+    pub allowed_profiles: Option<Vec<SigningProfile>>,
+}
+
+impl CatalogVerifyingKeys {
+    pub fn hybrid_ed25519(ed25519: VerifyingKey, mldsa87: ml_dsa_87::PublicKey) -> Self {
+        Self {
+            ed25519: Some(ed25519),
+            p384: None,
+            mldsa87,
+            allowed_profiles: Some(vec![SigningProfile::HybridEd25519MlDsa87]),
+        }
+    }
+
+    pub fn hybrid_p384(p384: P384VerifyingKey, mldsa87: ml_dsa_87::PublicKey) -> Self {
+        Self {
+            ed25519: None,
+            p384: Some(p384),
+            mldsa87,
+            allowed_profiles: Some(vec![SigningProfile::HybridP384MlDsa87]),
+        }
+    }
+
+    pub fn pure_mldsa87(mldsa87: ml_dsa_87::PublicKey) -> Self {
+        Self {
+            ed25519: None,
+            p384: None,
+            mldsa87,
+            allowed_profiles: Some(vec![SigningProfile::PureMlDsa87]),
+        }
+    }
+}
+
+fn validate_artifact_matches_profile(artifact: &PayloadArtifact, profile: SigningProfile) -> Result<()> {
+    match profile {
+        SigningProfile::HybridEd25519MlDsa87 => {
+            if artifact.payload_signature_ed25519.is_none() {
+                return Err(OffuttError::InvalidCatalog(format!(
+                    "payload '{}' missing payload_signature_ed25519 for profile {}",
+                    artifact.filename, profile
+                )));
+            }
+            if artifact.payload_signature_p384.is_some() {
+                return Err(OffuttError::InvalidCatalog(format!(
+                    "payload '{}' has unexpected payload_signature_p384 for profile {}",
+                    artifact.filename, profile
+                )));
+            }
+        }
+        SigningProfile::HybridP384MlDsa87 => {
+            if artifact.payload_signature_p384.is_none() {
+                return Err(OffuttError::InvalidCatalog(format!(
+                    "payload '{}' missing payload_signature_p384 for profile {}",
+                    artifact.filename, profile
+                )));
+            }
+            if artifact.payload_signature_ed25519.is_some() {
+                return Err(OffuttError::InvalidCatalog(format!(
+                    "payload '{}' contains forbidden <384-bit payload_signature_ed25519 for profile {}",
+                    artifact.filename, profile
+                )));
+            }
+        }
+        SigningProfile::PureMlDsa87 => {
+            if artifact.payload_signature_ed25519.is_some() || artifact.payload_signature_p384.is_some() {
+                return Err(OffuttError::InvalidCatalog(format!(
+                    "payload '{}' contains classical signature(s) forbidden in pure PQC profile {}",
+                    artifact.filename, profile
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_catalog_for_profile(catalog: &Catalog, profile: SigningProfile) -> Result<()> {
+    for channel in catalog.channels.values() {
+        for release in channel.releases.values() {
+            validate_artifact_matches_profile(&release.full_payload, profile)?;
+            for delta in release.delta_payloads.values() {
+                validate_artifact_matches_profile(delta, profile)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn sign_catalog_with_profile(catalog: &Catalog, keys: CatalogSigningKeys<'_>) -> Result<SignedCatalogEnvelope> {
+    catalog.validate()?;
+    let profile = keys.profile();
+    validate_catalog_for_profile(catalog, profile)?;
+
+    let (mldsa_signing_key, mldsa_verifying_key) = match keys {
+        CatalogSigningKeys::HybridEd25519MlDsa87 {
+            mldsa87_priv,
+            mldsa87_pub,
+            ..
+        }
+        | CatalogSigningKeys::HybridP384MlDsa87 {
+            mldsa87_priv,
+            mldsa87_pub,
+            ..
+        }
+        | CatalogSigningKeys::PureMlDsa87 {
+            mldsa87_priv,
+            mldsa87_pub,
+        } => (mldsa87_priv, mldsa87_pub),
+    };
+    verify_mldsa87_keypair(mldsa_signing_key, mldsa_verifying_key)?;
+
+    let catalog_json = serde_json::to_string_pretty(catalog)?;
+    let signature_ml_dsa_87 = sign_mldsa87_b64(mldsa_signing_key, catalog_json.as_bytes(), CATALOG_MLDSA_CONTEXT)?;
+    let pqc_key_id = mldsa87_key_id(mldsa_verifying_key);
+    let fresh_msg = catalog.freshness_message()?;
+    let freshness_signature_ml_dsa_87 = sign_mldsa87_b64(mldsa_signing_key, &fresh_msg, FRESHNESS_MLDSA_CONTEXT)?;
+
+    match keys {
+        CatalogSigningKeys::HybridEd25519MlDsa87 { ed25519, .. } => {
+            let signature_ed25519 = Some(sign_ed25519_b64(ed25519, catalog_json.as_bytes()));
+            let key_id = Some(ed25519_key_id(&ed25519.verifying_key()));
+            let freshness_signature_ed25519 = Some(sign_ed25519_b64(ed25519, &fresh_msg));
+            Ok(SignedCatalogEnvelope {
+                catalog_json,
+                signing_profile: None,
+                signature_ed25519,
+                key_id,
+                signature_p384: None,
+                p384_key_id: None,
+                signature_ml_dsa_87,
+                pqc_key_id,
+                freshness_signature_ed25519,
+                freshness_signature_p384: None,
+                freshness_signature_ml_dsa_87,
+            })
+        }
+        CatalogSigningKeys::HybridP384MlDsa87 { p384, .. } => {
+            let signature_p384 = Some(sign_p384_b64(p384, catalog_json.as_bytes()));
+            let p384_key_id = Some(p384_key_id(p384.verifying_key()));
+            let freshness_signature_p384 = Some(sign_p384_b64(p384, &fresh_msg));
+            Ok(SignedCatalogEnvelope {
+                catalog_json,
+                signing_profile: Some(SigningProfile::HybridP384MlDsa87),
+                signature_ed25519: None,
+                key_id: None,
+                signature_p384,
+                p384_key_id,
+                signature_ml_dsa_87,
+                pqc_key_id,
+                freshness_signature_ed25519: None,
+                freshness_signature_p384,
+                freshness_signature_ml_dsa_87,
+            })
+        }
+        CatalogSigningKeys::PureMlDsa87 { .. } => Ok(SignedCatalogEnvelope {
+            catalog_json,
+            signing_profile: Some(SigningProfile::PureMlDsa87),
+            signature_ed25519: None,
+            key_id: None,
+            signature_p384: None,
+            p384_key_id: None,
+            signature_ml_dsa_87,
+            pqc_key_id,
+            freshness_signature_ed25519: None,
+            freshness_signature_p384: None,
+            freshness_signature_ml_dsa_87,
+        }),
+    }
+}
+
 pub fn sign_catalog(
     catalog: &Catalog,
     ed_signing_key: &SigningKey,
     mldsa_signing_key: &ml_dsa_87::PrivateKey,
     mldsa_verifying_key: &ml_dsa_87::PublicKey,
 ) -> Result<SignedCatalogEnvelope> {
-    catalog.validate()?;
-    verify_mldsa87_keypair(mldsa_signing_key, mldsa_verifying_key)?;
-    let catalog_json = serde_json::to_string_pretty(catalog)?;
-    let signature_ed25519 = sign_ed25519_b64(ed_signing_key, catalog_json.as_bytes());
-    let key_id = ed25519_key_id(&ed_signing_key.verifying_key());
-    let signature_ml_dsa_87 = sign_mldsa87_b64(mldsa_signing_key, catalog_json.as_bytes(), CATALOG_MLDSA_CONTEXT)?;
-    let pqc_key_id = mldsa87_key_id(mldsa_verifying_key);
-    let fresh_msg = catalog.freshness_message()?;
-    let freshness_signature_ed25519 = sign_ed25519_b64(ed_signing_key, &fresh_msg);
-    let freshness_signature_ml_dsa_87 = sign_mldsa87_b64(mldsa_signing_key, &fresh_msg, FRESHNESS_MLDSA_CONTEXT)?;
-    Ok(SignedCatalogEnvelope {
-        catalog_json,
-        signature_ed25519,
-        key_id,
-        signature_ml_dsa_87,
-        pqc_key_id,
-        freshness_signature_ed25519,
-        freshness_signature_ml_dsa_87,
-    })
+    sign_catalog_with_profile(
+        catalog,
+        CatalogSigningKeys::HybridEd25519MlDsa87 {
+            ed25519: ed_signing_key,
+            mldsa87_priv: mldsa_signing_key,
+            mldsa87_pub: mldsa_verifying_key,
+        },
+    )
 }
 
 pub fn verify_and_decode(
@@ -389,16 +617,26 @@ pub fn verify_and_decode_with_options(
     now: DateTime<Utc>,
     allow_expired: bool,
 ) -> Result<Catalog> {
-    let expected_key_id = ed25519_key_id(ed_verifying_key);
-    let key_matches: bool = envelope.key_id.as_bytes().ct_eq(expected_key_id.as_bytes()).into();
-    if !key_matches {
-        return Err(OffuttError::InvalidSignature(format!(
-            "catalog key_id '{}' does not match Ed25519 verifying key '{}'",
-            envelope.key_id, expected_key_id
-        )));
+    let keys = CatalogVerifyingKeys::hybrid_ed25519(*ed_verifying_key, mldsa_verifying_key.clone());
+    verify_and_decode_with_profile(envelope, &keys, now, allow_expired)
+}
+
+pub fn verify_and_decode_with_profile(
+    envelope: &SignedCatalogEnvelope,
+    keys: &CatalogVerifyingKeys,
+    now: DateTime<Utc>,
+    allow_expired: bool,
+) -> Result<Catalog> {
+    let profile = envelope.effective_profile();
+    if let Some(ref allowed) = keys.allowed_profiles {
+        if !allowed.contains(&profile) {
+            return Err(OffuttError::InvalidSignature(format!(
+                "catalog signing profile '{profile}' is not permitted by verifier policy"
+            )));
+        }
     }
 
-    let expected_pqc_key_id = mldsa87_key_id(mldsa_verifying_key);
+    let expected_pqc_key_id = mldsa87_key_id(&keys.mldsa87);
     let pqc_key_matches: bool = envelope
         .pqc_key_id
         .as_bytes()
@@ -411,40 +649,169 @@ pub fn verify_and_decode_with_options(
         )));
     }
 
-    // Dual-verification invariant: BOTH Ed25519 and ML-DSA-87 must verify cleanly.
-    verify_ed25519_b64(
-        ed_verifying_key,
-        envelope.catalog_json.as_bytes(),
-        &envelope.signature_ed25519,
-    )?;
-    verify_mldsa87_b64(
-        mldsa_verifying_key,
-        envelope.catalog_json.as_bytes(),
-        CATALOG_MLDSA_CONTEXT,
-        &envelope.signature_ml_dsa_87,
-    )?;
+    match profile {
+        SigningProfile::HybridEd25519MlDsa87 => {
+            if envelope.signature_p384.is_some()
+                || envelope.p384_key_id.is_some()
+                || envelope.freshness_signature_p384.is_some()
+            {
+                return Err(OffuttError::InvalidSignature(
+                    "unexpected P-384 signature field(s) on hybrid_ed25519_mldsa87 catalog".into(),
+                ));
+            }
+            let ed_vk = keys.ed25519.as_ref().ok_or_else(|| {
+                OffuttError::InvalidSignature("no Ed25519 verifying key configured for hybrid_ed25519_mldsa87".into())
+            })?;
+            let key_id = envelope
+                .key_id
+                .as_deref()
+                .ok_or_else(|| OffuttError::InvalidSignature("missing key_id on Ed25519 catalog".into()))?;
+            let sig_ed = envelope
+                .signature_ed25519
+                .as_deref()
+                .ok_or_else(|| OffuttError::InvalidSignature("missing signature_ed25519 on Ed25519 catalog".into()))?;
+            let fresh_ed = envelope.freshness_signature_ed25519.as_deref().ok_or_else(|| {
+                OffuttError::InvalidSignature("missing freshness_signature_ed25519 on Ed25519 catalog".into())
+            })?;
 
-    let catalog: Catalog = serde_json::from_str(&envelope.catalog_json)?;
-    catalog.validate()?;
+            let expected_key_id = ed25519_key_id(ed_vk);
+            let key_matches: bool = key_id.as_bytes().ct_eq(expected_key_id.as_bytes()).into();
+            if !key_matches {
+                return Err(OffuttError::InvalidSignature(format!(
+                    "catalog key_id '{}' does not match Ed25519 verifying key '{}'",
+                    key_id, expected_key_id
+                )));
+            }
+            verify_ed25519_b64(ed_vk, envelope.catalog_json.as_bytes(), sig_ed)?;
+            verify_mldsa87_b64(
+                &keys.mldsa87,
+                envelope.catalog_json.as_bytes(),
+                CATALOG_MLDSA_CONTEXT,
+                &envelope.signature_ml_dsa_87,
+            )?;
 
-    // The freshness statement is what devices check; it must match this catalog.
-    let fresh_msg = catalog.freshness_message()?;
-    verify_ed25519_b64(ed_verifying_key, &fresh_msg, &envelope.freshness_signature_ed25519)?;
-    verify_mldsa87_b64(
-        mldsa_verifying_key,
-        &fresh_msg,
-        FRESHNESS_MLDSA_CONTEXT,
-        &envelope.freshness_signature_ml_dsa_87,
-    )?;
+            let catalog: Catalog = serde_json::from_str(&envelope.catalog_json)?;
+            catalog.validate()?;
+            validate_catalog_for_profile(&catalog, profile)?;
 
-    if !allow_expired && now >= catalog.expires_at {
-        return Err(OffuttError::CatalogExpired {
-            expires_at: catalog.expires_at.to_rfc3339(),
-            now: now.to_rfc3339(),
-        });
+            let fresh_msg = catalog.freshness_message()?;
+            verify_ed25519_b64(ed_vk, &fresh_msg, fresh_ed)?;
+            verify_mldsa87_b64(
+                &keys.mldsa87,
+                &fresh_msg,
+                FRESHNESS_MLDSA_CONTEXT,
+                &envelope.freshness_signature_ml_dsa_87,
+            )?;
+
+            if !allow_expired && now >= catalog.expires_at {
+                return Err(OffuttError::CatalogExpired {
+                    expires_at: catalog.expires_at.to_rfc3339(),
+                    now: now.to_rfc3339(),
+                });
+            }
+            Ok(catalog)
+        }
+        SigningProfile::HybridP384MlDsa87 => {
+            if envelope.signature_ed25519.is_some()
+                || envelope.key_id.is_some()
+                || envelope.freshness_signature_ed25519.is_some()
+            {
+                return Err(OffuttError::InvalidSignature(
+                    "forbidden <384-bit Ed25519 field(s) present on hybrid_p384_mldsa87 catalog".into(),
+                ));
+            }
+            let p384_vk = keys.p384.as_ref().ok_or_else(|| {
+                OffuttError::InvalidSignature("no P-384 verifying key configured for hybrid_p384_mldsa87".into())
+            })?;
+            let p384_kid = envelope
+                .p384_key_id
+                .as_deref()
+                .ok_or_else(|| OffuttError::InvalidSignature("missing p384_key_id on P-384 catalog".into()))?;
+            let sig_p384 = envelope
+                .signature_p384
+                .as_deref()
+                .ok_or_else(|| OffuttError::InvalidSignature("missing signature_p384 on P-384 catalog".into()))?;
+            let fresh_p384 = envelope.freshness_signature_p384.as_deref().ok_or_else(|| {
+                OffuttError::InvalidSignature("missing freshness_signature_p384 on P-384 catalog".into())
+            })?;
+
+            let expected_p384_kid = p384_key_id(p384_vk);
+            let p384_matches: bool = p384_kid.as_bytes().ct_eq(expected_p384_kid.as_bytes()).into();
+            if !p384_matches {
+                return Err(OffuttError::InvalidSignature(format!(
+                    "catalog p384_key_id '{}' does not match P-384 verifying key '{}'",
+                    p384_kid, expected_p384_kid
+                )));
+            }
+            verify_p384_b64(p384_vk, envelope.catalog_json.as_bytes(), sig_p384)?;
+            verify_mldsa87_b64(
+                &keys.mldsa87,
+                envelope.catalog_json.as_bytes(),
+                CATALOG_MLDSA_CONTEXT,
+                &envelope.signature_ml_dsa_87,
+            )?;
+
+            let catalog: Catalog = serde_json::from_str(&envelope.catalog_json)?;
+            catalog.validate()?;
+            validate_catalog_for_profile(&catalog, profile)?;
+
+            let fresh_msg = catalog.freshness_message()?;
+            verify_p384_b64(p384_vk, &fresh_msg, fresh_p384)?;
+            verify_mldsa87_b64(
+                &keys.mldsa87,
+                &fresh_msg,
+                FRESHNESS_MLDSA_CONTEXT,
+                &envelope.freshness_signature_ml_dsa_87,
+            )?;
+
+            if !allow_expired && now >= catalog.expires_at {
+                return Err(OffuttError::CatalogExpired {
+                    expires_at: catalog.expires_at.to_rfc3339(),
+                    now: now.to_rfc3339(),
+                });
+            }
+            Ok(catalog)
+        }
+        SigningProfile::PureMlDsa87 => {
+            if envelope.signature_ed25519.is_some()
+                || envelope.key_id.is_some()
+                || envelope.freshness_signature_ed25519.is_some()
+                || envelope.signature_p384.is_some()
+                || envelope.p384_key_id.is_some()
+                || envelope.freshness_signature_p384.is_some()
+            {
+                return Err(OffuttError::InvalidSignature(
+                    "classical signature field(s) forbidden on pure_mldsa87 catalog".into(),
+                ));
+            }
+            verify_mldsa87_b64(
+                &keys.mldsa87,
+                envelope.catalog_json.as_bytes(),
+                CATALOG_MLDSA_CONTEXT,
+                &envelope.signature_ml_dsa_87,
+            )?;
+
+            let catalog: Catalog = serde_json::from_str(&envelope.catalog_json)?;
+            catalog.validate()?;
+            validate_catalog_for_profile(&catalog, profile)?;
+
+            let fresh_msg = catalog.freshness_message()?;
+            verify_mldsa87_b64(
+                &keys.mldsa87,
+                &fresh_msg,
+                FRESHNESS_MLDSA_CONTEXT,
+                &envelope.freshness_signature_ml_dsa_87,
+            )?;
+
+            if !allow_expired && now >= catalog.expires_at {
+                return Err(OffuttError::CatalogExpired {
+                    expires_at: catalog.expires_at.to_rfc3339(),
+                    now: now.to_rfc3339(),
+                });
+            }
+            Ok(catalog)
+        }
     }
-
-    Ok(catalog)
 }
 
 pub fn validate_epoch_monotonic(current_epoch: u64, candidate_epoch: u64) -> Result<()> {
@@ -519,7 +886,7 @@ mod tests {
 
         // Tamper detection if ONLY Ed25519 signature is corrupted (even if ML-DSA-87 is valid!)
         let mut tampered_ed = env.clone();
-        tampered_ed.signature_ed25519 = "AAAA".into();
+        tampered_ed.signature_ed25519 = Some("AAAA".into());
         assert!(verify_and_decode(&tampered_ed, &ed_vk, &pqc_pk, now).is_err());
 
         // Freshness statement: both signatures must verify, and a statement
@@ -570,7 +937,8 @@ mod tests {
             sha512_hex: hex::encode(sha512_bytes),
             metadata_size: 16,
             metadata_signature_rsa: BASE64.encode([0x11u8; 512]),
-            payload_signature_ed25519: BASE64.encode([0x22u8; 64]),
+            payload_signature_ed25519: Some(BASE64.encode([0x22u8; 64])),
+            payload_signature_p384: None,
             payload_signature_ml_dsa_87: BASE64.encode([0x33u8; ml_dsa_87::SIG_LEN]),
             is_delta,
             source_version: src.map(str::to_string),
@@ -691,7 +1059,7 @@ mod tests {
             .get_mut("2026.12.05.0")
             .unwrap()
             .full_payload
-            .payload_signature_ed25519 = BASE64.encode([0x22u8; 32]);
+            .payload_signature_ed25519 = Some(BASE64.encode([0x22u8; 32]));
         assert!(bad.validate().is_err());
 
         let mut bad = cat.clone();
@@ -786,7 +1154,8 @@ mod tests {
             sha512_hex: hex::encode(sha512_bytes),
             metadata_size: 16,
             metadata_signature_rsa: BASE64.encode([0x11u8; 512]),
-            payload_signature_ed25519: BASE64.encode([0x22u8; 64]),
+            payload_signature_ed25519: Some(BASE64.encode([0x22u8; 64])),
+            payload_signature_p384: None,
             payload_signature_ml_dsa_87: BASE64.encode([0x33u8; ml_dsa_87::SIG_LEN]),
             is_delta,
             source_version: src.map(str::to_string),
@@ -867,5 +1236,110 @@ mod tests {
             dup_delta.validate().is_err(),
             "duplicate equivalent delta source keys must be rejected"
         );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn p384_hybrid_and_pure_mldsa87_catalog_profiles_roundtrip_and_reject_downgrades() {
+        use crate::crypto::generate_p384_keypair;
+
+        let (_ed_sk, ed_vk) = generate_ed25519_keypair();
+        let (p384_sk, p384_vk) = generate_p384_keypair();
+        let (pqc_pk, pqc_sk) = generate_mldsa87_keypair().unwrap();
+        let now = Utc::now();
+        let sha256_bytes = [0xAAu8; 32];
+        let sha512_bytes = [0xBBu8; 64];
+
+        let mut p384_cat = Catalog::empty(
+            DEFAULT_APP_ID.to_string(),
+            DEFAULT_BOARD.to_string(),
+            "PEM".to_string(),
+            now,
+            now + Duration::hours(24),
+        );
+        p384_cat.channels.get_mut("stable").unwrap().releases.insert(
+            "2026.12.05.0".into(),
+            ReleaseEntry {
+                version: "2026.12.05.0".into(),
+                published_at: now,
+                rollout_percentage: 100,
+                max_days_to_scatter: 1,
+                deadline: None,
+                full_payload: PayloadArtifact {
+                    filename: "full.bin".into(),
+                    size: 1024,
+                    sha256_b64: BASE64.encode(sha256_bytes),
+                    sha256_hex: hex::encode(sha256_bytes),
+                    sha512_b64: BASE64.encode(sha512_bytes),
+                    sha512_hex: hex::encode(sha512_bytes),
+                    metadata_size: 16,
+                    metadata_signature_rsa: BASE64.encode([0x11u8; 512]),
+                    payload_signature_ed25519: None,
+                    payload_signature_p384: Some(BASE64.encode([0x44u8; 96])),
+                    payload_signature_ml_dsa_87: BASE64.encode([0x33u8; ml_dsa_87::SIG_LEN]),
+                    is_delta: false,
+                    source_version: None,
+                },
+                delta_payloads: BTreeMap::new(),
+                release_notes_url: None,
+            },
+        );
+        p384_cat.channels.get_mut("stable").unwrap().latest_version = Some("2026.12.05.0".into());
+
+        let p384_env = sign_catalog_with_profile(
+            &p384_cat,
+            CatalogSigningKeys::HybridP384MlDsa87 {
+                p384: &p384_sk,
+                mldsa87_priv: &pqc_sk,
+                mldsa87_pub: &pqc_pk,
+            },
+        )
+        .unwrap();
+        assert_eq!(p384_env.effective_profile(), SigningProfile::HybridP384MlDsa87);
+        assert!(p384_env.signature_ed25519.is_none());
+        assert!(p384_env.signature_p384.is_some());
+
+        let p384_keys = CatalogVerifyingKeys::hybrid_p384(p384_vk, pqc_pk.clone());
+        assert!(verify_and_decode_with_profile(&p384_env, &p384_keys, now, false).is_ok());
+        // Legacy Ed25519-only verifier rejects P-384 catalog
+        assert!(verify_and_decode(&p384_env, &ed_vk, &pqc_pk, now).is_err());
+        // Pure ML-DSA-87 verifier policy rejects P-384 catalog
+        let pure_keys = CatalogVerifyingKeys::pure_mldsa87(pqc_pk.clone());
+        assert!(verify_and_decode_with_profile(&p384_env, &pure_keys, now, false).is_err());
+
+        // Corrupted P-384 signature fails even when ML-DSA-87 is valid
+        let mut bad_p384 = p384_env.clone();
+        bad_p384.signature_p384 = Some(BASE64.encode([0u8; 96]));
+        assert!(verify_and_decode_with_profile(&bad_p384, &p384_keys, now, false).is_err());
+
+        // Pure ML-DSA-87 catalog (zero classical keys/signatures)
+        let mut pure_cat = p384_cat.clone();
+        pure_cat
+            .channels
+            .get_mut("stable")
+            .unwrap()
+            .releases
+            .get_mut("2026.12.05.0")
+            .unwrap()
+            .full_payload
+            .payload_signature_p384 = None;
+
+        let pure_env = sign_catalog_with_profile(
+            &pure_cat,
+            CatalogSigningKeys::PureMlDsa87 {
+                mldsa87_priv: &pqc_sk,
+                mldsa87_pub: &pqc_pk,
+            },
+        )
+        .unwrap();
+        assert_eq!(pure_env.effective_profile(), SigningProfile::PureMlDsa87);
+        assert!(pure_env.signature_ed25519.is_none());
+        assert!(pure_env.signature_p384.is_none());
+        assert!(verify_and_decode_with_profile(&pure_env, &pure_keys, now, false).is_ok());
+
+        // Pure ML-DSA-87 rejects injected Ed25519/P-384 fields
+        let mut smuggled = pure_env.clone();
+        smuggled.signature_ed25519 = Some(BASE64.encode([0u8; 64]));
+        assert!(verify_and_decode_with_profile(&smuggled, &pure_keys, now, false).is_err());
     }
 }

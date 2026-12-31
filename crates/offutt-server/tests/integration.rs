@@ -11,12 +11,13 @@ use axum::http::{header, Request, StatusCode};
 use chrono::{Duration, Utc};
 use http_body_util::BodyExt;
 use offutt_core::catalog::{
-    sign_catalog, Catalog, ChannelState, PayloadArtifact, ReleaseEntry, SignedCatalogEnvelope, DEFAULT_APP_ID,
-    DEFAULT_BOARD,
+    sign_catalog, sign_catalog_with_profile, Catalog, CatalogSigningKeys, CatalogVerifyingKeys, ChannelState,
+    PayloadArtifact, ReleaseEntry, SignedCatalogEnvelope, DEFAULT_APP_ID, DEFAULT_BOARD,
 };
 use offutt_core::crypto::{
-    generate_ed25519_keypair, generate_mldsa87_keypair, generate_rsa_keypair, sha256_file, sha256_prefix,
-    sign_bound_payload_ed25519, sign_bound_payload_mldsa87, sign_rsa_sha256_digest_b64, PayloadBinding,
+    generate_ed25519_keypair, generate_mldsa87_keypair, generate_p384_keypair, generate_rsa_keypair, sha256_file,
+    sha256_prefix, sign_bound_payload_ed25519, sign_bound_payload_mldsa87, sign_bound_payload_p384,
+    sign_rsa_sha256_digest_b64, PayloadBinding,
 };
 use offutt_core::StorageBackend;
 use offutt_server::state::LoadedCatalog;
@@ -70,7 +71,8 @@ fn build_fixture(expired: bool) -> TestFixture {
         sha512_hex: full_digest.sha512_hex.clone(),
         metadata_size: 16,
         metadata_signature_rsa: sign_rsa_sha256_digest_b64(&rsa_sk, &full_meta_digest).unwrap(),
-        payload_signature_ed25519: sign_bound_payload_ed25519(&ed_sk, &full_digest, &full_binding).unwrap(),
+        payload_signature_ed25519: Some(sign_bound_payload_ed25519(&ed_sk, &full_digest, &full_binding).unwrap()),
+        payload_signature_p384: None,
         payload_signature_ml_dsa_87: sign_bound_payload_mldsa87(&pqc_sk, &full_digest, &full_binding).unwrap(),
         is_delta: false,
         source_version: None,
@@ -101,7 +103,8 @@ fn build_fixture(expired: bool) -> TestFixture {
         sha512_hex: delta_digest.sha512_hex.clone(),
         metadata_size: 12,
         metadata_signature_rsa: sign_rsa_sha256_digest_b64(&rsa_sk, &delta_meta_digest).unwrap(),
-        payload_signature_ed25519: sign_bound_payload_ed25519(&ed_sk, &delta_digest, &delta_binding).unwrap(),
+        payload_signature_ed25519: Some(sign_bound_payload_ed25519(&ed_sk, &delta_digest, &delta_binding).unwrap()),
+        payload_signature_p384: None,
         payload_signature_ml_dsa_87: sign_bound_payload_mldsa87(&pqc_sk, &delta_digest, &delta_binding).unwrap(),
         is_delta: true,
         source_version: Some("2026.12.04.0".into()),
@@ -660,4 +663,188 @@ async fn payload_range_serving_json_apis_and_traversal_blocking() {
         .await
         .unwrap();
     assert_eq!(raw_cat.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn omaha_and_json_endpoints_serve_p384_hybrid_and_pure_mldsa87_profiles() {
+    let uniq = format!(
+        "offutt-int-profiles-{}-{}",
+        std::process::id(),
+        FIXTURE_SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    let temp_dir = std::env::temp_dir().join(uniq);
+    let payloads_dir = temp_dir.join("payloads");
+    fs::create_dir_all(&payloads_dir).unwrap();
+
+    let (p384_sk, p384_vk) = generate_p384_keypair();
+    let (pqc_pk, pqc_sk) = generate_mldsa87_keypair().unwrap();
+    let (rsa_sk, rsa_pk) = generate_rsa_keypair(4096).unwrap();
+    let rsa_pub_pem = rsa_pk.to_public_key_pem(LineEnding::LF).unwrap();
+
+    let full_name = "titaniumos-2026.12.05.0-full.bin";
+    let full_path = payloads_dir.join(full_name);
+    fs::write(&full_path, b"CrAU\x00\x02\x00\x00TITANIUMOS_P384_PURE_TEST").unwrap();
+    let digest = sha256_file(&full_path).unwrap();
+    let binding = PayloadBinding::new(DEFAULT_APP_ID, DEFAULT_BOARD, "stable", "2026.12.05.0", None);
+    let meta_digest = sha256_prefix(&full_path, 16).unwrap();
+
+    let now = Utc::now();
+    let make_cat = |ed: Option<String>, p384: Option<String>| {
+        let mut catalog = Catalog::empty(
+            DEFAULT_APP_ID.into(),
+            DEFAULT_BOARD.into(),
+            rsa_pub_pem.clone(),
+            now - Duration::hours(1),
+            now + Duration::hours(24),
+        );
+        let mut releases = BTreeMap::new();
+        releases.insert(
+            "2026.12.05.0".into(),
+            ReleaseEntry {
+                version: "2026.12.05.0".into(),
+                published_at: now,
+                rollout_percentage: 100,
+                max_days_to_scatter: 7,
+                deadline: None,
+                full_payload: PayloadArtifact {
+                    filename: full_name.into(),
+                    size: digest.size,
+                    sha256_b64: digest.sha256_b64.clone(),
+                    sha256_hex: digest.sha256_hex.clone(),
+                    sha512_b64: digest.sha512_b64.clone(),
+                    sha512_hex: digest.sha512_hex.clone(),
+                    metadata_size: 16,
+                    metadata_signature_rsa: sign_rsa_sha256_digest_b64(&rsa_sk, &meta_digest).unwrap(),
+                    payload_signature_ed25519: ed,
+                    payload_signature_p384: p384,
+                    payload_signature_ml_dsa_87: sign_bound_payload_mldsa87(&pqc_sk, &digest, &binding).unwrap(),
+                    is_delta: false,
+                    source_version: None,
+                },
+                delta_payloads: BTreeMap::new(),
+                release_notes_url: None,
+            },
+        );
+        catalog.channels.insert(
+            "stable".into(),
+            ChannelState {
+                name: "stable".into(),
+                latest_version: Some("2026.12.05.0".into()),
+                min_allowed_version: None,
+                releases,
+            },
+        );
+        catalog
+    };
+
+    // 1. HybridP384MlDsa87 server
+    let p384_cat = make_cat(
+        None,
+        Some(sign_bound_payload_p384(&p384_sk, &digest, &binding).unwrap()),
+    );
+    let p384_env = sign_catalog_with_profile(
+        &p384_cat,
+        CatalogSigningKeys::HybridP384MlDsa87 {
+            p384: &p384_sk,
+            mldsa87_priv: &pqc_sk,
+            mldsa87_pub: &pqc_pk,
+        },
+    )
+    .unwrap();
+    let p384_state = AppState::new_with_keys(
+        LoadedCatalog {
+            envelope: p384_env,
+            catalog: p384_cat,
+            loaded_at: now,
+        },
+        StorageBackend::LocalFs {
+            root_dir: payloads_dir.clone(),
+            public_base_url: "https://offutt.ca".into(),
+        },
+        CatalogVerifyingKeys::hybrid_p384(p384_vk, pqc_pk.clone()),
+        true,
+        64 * 1024,
+    );
+    let p384_app = build_router(p384_state);
+
+    let req_xml = r#"<?xml version="1.0" encoding="UTF-8"?><request protocol="3.0"><app appid="{717A4105-A3D6-46E2-9E41-717A41050001}" version="2026.12.04.0" track="stable-channel" board="amd64-titanium"><updatecheck/></app></request>"#;
+    let resp = p384_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/service/update2")
+                .body(Body::from(req_xml))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let xml = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(xml.contains("OffuttProfile=\"ecdsa-p384+mldsa87\""));
+    assert!(xml.contains("OffuttFreshnessP384=\""));
+    assert!(xml.contains("OffuttSignatureP384=\""));
+    assert!(!xml.contains("Ed25519"));
+
+    let ch_resp = p384_app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/channels/stable/latest")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ch_json: serde_json::Value =
+        serde_json::from_slice(&ch_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(ch_json["signing_profile"], "hybrid_p384_mldsa87");
+    assert!(ch_json["p384_key_id"].as_str().is_some());
+    assert!(ch_json["catalog_signature_p384"].as_str().is_some());
+    assert!(ch_json.get("catalog_signature_ed25519").is_none());
+
+    // 2. PureMlDsa87 server
+    let pure_cat = make_cat(None, None);
+    let pure_env = sign_catalog_with_profile(
+        &pure_cat,
+        CatalogSigningKeys::PureMlDsa87 {
+            mldsa87_priv: &pqc_sk,
+            mldsa87_pub: &pqc_pk,
+        },
+    )
+    .unwrap();
+    let pure_state = AppState::new_with_keys(
+        LoadedCatalog {
+            envelope: pure_env,
+            catalog: pure_cat,
+            loaded_at: now,
+        },
+        StorageBackend::LocalFs {
+            root_dir: payloads_dir,
+            public_base_url: "https://offutt.ca".into(),
+        },
+        CatalogVerifyingKeys::pure_mldsa87(pqc_pk),
+        true,
+        64 * 1024,
+    );
+    let pure_app = build_router(pure_state);
+    let resp = pure_app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/service/update2")
+                .body(Body::from(req_xml))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let xml = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(xml.contains("OffuttProfile=\"mldsa87\""));
+    assert!(xml.contains("OffuttFreshnessMlDsa87=\""));
+    assert!(xml.contains("OffuttSignatureMlDsa87=\""));
+    assert!(!xml.contains("Ed25519"));
+    assert!(!xml.contains("P384"));
+
+    let _ = fs::remove_dir_all(&temp_dir);
 }

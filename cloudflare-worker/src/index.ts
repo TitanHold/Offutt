@@ -214,13 +214,15 @@ export default {
         return jsonResponse(
           {
             schema_version: loaded.catalog.schema_version,
+            signing_profile: loaded.envelope.signing_profile ?? "hybrid_ed25519_mldsa87",
             epoch: loaded.catalog.epoch,
             app_id: loaded.catalog.app_id,
             board: loaded.catalog.board,
             generated_at: loaded.catalog.generated_at,
             expires_at: loaded.catalog.expires_at,
             expired: loaded.expired,
-            key_id: loaded.envelope.key_id,
+            ...(loaded.envelope.key_id ? { key_id: loaded.envelope.key_id } : {}),
+            ...(loaded.envelope.p384_key_id ? { p384_key_id: loaded.envelope.p384_key_id } : {}),
             pqc_key_id: loaded.envelope.pqc_key_id,
             channels,
           },
@@ -259,14 +261,21 @@ export default {
         return jsonResponse(
           {
             channel: channel.name,
+            signing_profile: loaded.envelope.signing_profile ?? "hybrid_ed25519_mldsa87",
             epoch: loaded.catalog.epoch,
             app_id: loaded.catalog.app_id,
             board: loaded.catalog.board,
             expires_at: loaded.catalog.expires_at,
             expired: loaded.expired,
-            key_id: loaded.envelope.key_id,
+            ...(loaded.envelope.key_id ? { key_id: loaded.envelope.key_id } : {}),
+            ...(loaded.envelope.p384_key_id ? { p384_key_id: loaded.envelope.p384_key_id } : {}),
             pqc_key_id: loaded.envelope.pqc_key_id,
-            catalog_signature_ed25519: loaded.envelope.signature_ed25519,
+            ...(loaded.envelope.signature_ed25519
+              ? { catalog_signature_ed25519: loaded.envelope.signature_ed25519 }
+              : {}),
+            ...(loaded.envelope.signature_p384
+              ? { catalog_signature_p384: loaded.envelope.signature_p384 }
+              : {}),
             catalog_signature_ml_dsa_87: loaded.envelope.signature_ml_dsa_87,
             codebase_url: getCodebaseUrl(request),
             release,

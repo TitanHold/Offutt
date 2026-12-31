@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use offutt_core::omaha::MAX_OMAHA_REQUEST_BYTES;
-use offutt_core::StorageBackend;
+use offutt_core::{SigningProfile, StorageBackend};
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -39,8 +39,13 @@ impl Default for ServerSection {
 #[serde(deny_unknown_fields)]
 pub struct CatalogSection {
     pub path: PathBuf,
-    pub ed25519_pubkey_path: PathBuf,
+    #[serde(default)]
+    pub ed25519_pubkey_path: Option<PathBuf>,
+    #[serde(default)]
+    pub p384_pubkey_path: Option<PathBuf>,
     pub ml_dsa_87_pubkey_path: PathBuf,
+    #[serde(default)]
+    pub allowed_profiles: Option<Vec<SigningProfile>>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -164,12 +169,30 @@ impl OffuttConfig {
         }
         if let Ok(v) = std::env::var("OFFUTT_ED25519_PUBKEY_PATH") {
             if !v.trim().is_empty() {
-                self.catalog.ed25519_pubkey_path = PathBuf::from(v);
+                self.catalog.ed25519_pubkey_path = Some(PathBuf::from(v));
+            }
+        }
+        if let Ok(v) = std::env::var("OFFUTT_P384_PUBKEY_PATH") {
+            if !v.trim().is_empty() {
+                self.catalog.p384_pubkey_path = Some(PathBuf::from(v));
             }
         }
         if let Ok(v) = std::env::var("OFFUTT_MLDSA87_PUBKEY_PATH") {
             if !v.trim().is_empty() {
                 self.catalog.ml_dsa_87_pubkey_path = PathBuf::from(v);
+            }
+        }
+        if let Ok(v) = std::env::var("OFFUTT_ALLOWED_PROFILES") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                let parsed: Vec<SigningProfile> = trimmed
+                    .split(',')
+                    .filter(|s| !s.trim().is_empty())
+                    .filter_map(|s| s.parse().ok())
+                    .collect();
+                if !parsed.is_empty() {
+                    self.catalog.allowed_profiles = Some(parsed);
+                }
             }
         }
         if let Ok(v) = std::env::var("OFFUTT_STORAGE_LOCAL_DIR") {
