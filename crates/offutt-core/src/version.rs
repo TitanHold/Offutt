@@ -66,12 +66,31 @@ impl ReleaseVersion {
     }
 
     fn normalized_segments(&self) -> &[u64] {
-        let mut end = self.segments.len();
-        while end > 0 && self.segments[end - 1] == 0 {
-            end -= 1;
-        }
-        &self.segments[..end]
+        strip_trailing_zeroes(&self.segments)
     }
+}
+
+fn strip_trailing_zeroes(segments: &[u64]) -> &[u64] {
+    let mut end = segments.len();
+    while end > 0 && segments[end - 1] == 0 {
+        end -= 1;
+    }
+    &segments[..end]
+}
+
+fn compare_version_segments(lhs: &[u64], rhs: &[u64]) -> Ordering {
+    let a = strip_trailing_zeroes(lhs);
+    let b = strip_trailing_zeroes(rhs);
+    let max_len = a.len().max(b.len());
+    for i in 0..max_len {
+        let av = a.get(i).copied().unwrap_or(0);
+        let bv = b.get(i).copied().unwrap_or(0);
+        match av.cmp(&bv) {
+            Ordering::Equal => continue,
+            ord => return ord,
+        }
+    }
+    Ordering::Equal
 }
 
 impl fmt::Display for ReleaseVersion {
@@ -104,18 +123,7 @@ impl Hash for ReleaseVersion {
 
 impl Ord for ReleaseVersion {
     fn cmp(&self, other: &Self) -> Ordering {
-        let a = self.normalized_segments();
-        let b = other.normalized_segments();
-        let max_len = a.len().max(b.len());
-        for i in 0..max_len {
-            let av = a.get(i).copied().unwrap_or(0);
-            let bv = b.get(i).copied().unwrap_or(0);
-            match av.cmp(&bv) {
-                Ordering::Equal => continue,
-                ord => return ord,
-            }
-        }
-        Ordering::Equal
+        compare_version_segments(&self.segments, &other.segments)
     }
 }
 
@@ -214,5 +222,41 @@ mod tests {
         );
         assert!(ReleaseVersion::parse("2026.12.9.9").unwrap() < ReleaseVersion::parse("2026.12.10.0").unwrap());
         assert!(ReleaseVersion::parse("2026.12.05.0").unwrap() < ReleaseVersion::parse("16913.0.0").unwrap());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn proof_downgrade_policy_total_order() {
+        let a: [u64; 4] = kani::any();
+        let b: [u64; 4] = kani::any();
+        let c: [u64; 4] = kani::any();
+
+        // Reflexivity
+        assert_eq!(compare_version_segments(&a, &a), Ordering::Equal);
+
+        // Antisymmetry
+        let ab = compare_version_segments(&a, &b);
+        let ba = compare_version_segments(&b, &a);
+        assert_eq!(ab, ba.reverse());
+        if ab != Ordering::Greater && ba != Ordering::Greater {
+            assert_eq!(ab, Ordering::Equal);
+            assert_eq!(strip_trailing_zeroes(&a), strip_trailing_zeroes(&b));
+        }
+
+        // Transitivity
+        let bc = compare_version_segments(&b, &c);
+        let ac = compare_version_segments(&a, &c);
+        if ab != Ordering::Greater && bc != Ordering::Greater {
+            assert_ne!(ac, Ordering::Greater);
+        }
+
+        // Trailing-zero equality invariant
+        let a_padded = [a[0], a[1], a[2], a[3], 0, 0];
+        assert_eq!(compare_version_segments(&a, &a_padded), Ordering::Equal);
+        assert_eq!(strip_trailing_zeroes(&a), strip_trailing_zeroes(&a_padded));
     }
 }

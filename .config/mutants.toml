@@ -1,0 +1,11 @@
+examine_globs = [
+  "crates/offutt-core/src/version.rs",
+  "crates/offutt-core/src/omaha.rs",
+  "crates/offutt-core/src/catalog.rs",
+  "crates/offutt-core/src/enterprise.rs",
+]
+exclude_globs = [
+  "crates/offutt-ctl/**",
+  "crates/offutt-server/**",
+  "tests/**",
+]

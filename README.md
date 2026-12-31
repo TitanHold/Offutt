@@ -20,7 +20,7 @@ cargo build --release --bin offutt-server --bin offutt-ctl
 
 *Toolchain note:* This workspace intentionally pins Rust Edition `2021` and MSRV `1.85` (`Cargo.toml`) for conservative server and air-gapped build-host compatibility.
 
-See [docs/PROTOCOL.md](docs/PROTOCOL.md) for the Omaha v3 & catalog trust chain specification, [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for production deployment instructions, and [docs/ENTERPRISE_FLEET_AND_MIRROR.md](docs/ENTERPRISE_FLEET_AND_MIRROR.md) for the planned offline PQC enterprise signing, Synology Web Station / Windows IIS+DFSR mirror, and optional `offutt-fleet` container/Windows Service REST API specification.
+See [docs/PROTOCOL.md](docs/PROTOCOL.md) for the Omaha v3 & catalog trust chain specification, [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for production deployment instructions, [docs/ENTERPRISE_FLEET_AND_MIRROR.md](docs/ENTERPRISE_FLEET_AND_MIRROR.md) for the planned offline PQC enterprise signing, Synology Web Station / Windows IIS+DFSR mirror, and optional `offutt-fleet` container/Windows Service REST API specification, and [docs/RUST_HARDENING_AND_VERIFICATION.md](docs/RUST_HARDENING_AND_VERIFICATION.md) for the workspace `unsafe_code = "forbid"`, `cargo-deny`/`cargo-vet`, `proptest`, `cargo-nextest`, `cargo-mutants`, Miri, and Kani verification standards.
 
 ## License
 

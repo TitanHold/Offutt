@@ -489,6 +489,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn signs_verifies_hybrid_pqc_and_enforces_expiry_and_tampering() {
         let (ed_sk, ed_vk) = generate_ed25519_keypair();
         let (pqc_pk, pqc_sk) = generate_mldsa87_keypair().unwrap();
@@ -555,6 +556,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn catalog_validate_enforces_payload_filenames_and_strict_delta_ordering() {
         let now = Utc::now();
         let sha256_bytes = [0xAAu8; 32];
@@ -716,6 +718,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn validate_catalog_progression_rejects_same_epoch_substitution() {
         let (ed_sk, _ed_vk) = generate_ed25519_keypair();
         let (pqc_pk, pqc_sk) = generate_mldsa87_keypair().unwrap();
@@ -747,6 +750,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn sign_catalog_rejects_mismatched_mldsa87_keypair() {
         let (ed_sk, _ed_vk) = generate_ed25519_keypair();
         let (_pqc_pk_a, pqc_sk_a) = generate_mldsa87_keypair().unwrap();
@@ -768,6 +772,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn catalog_validate_enforces_ttl_cap_and_rejects_duplicate_normalized_versions() {
         let now = Utc::now();
         let sha256_bytes = [0xAAu8; 32];

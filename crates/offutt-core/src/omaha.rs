@@ -413,7 +413,7 @@ fn rollout_bucket(version: &str, cohort: &str) -> u8 {
     let word = u64::from_be_bytes([
         digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
     ]);
-    ((u128::from(word) * 100) >> 64) as u8
+    u8::try_from((u128::from(word) * 100) >> 64).unwrap_or(99)
 }
 
 /// Offline-signed freshness statement attached to every `<updatecheck>`.
@@ -697,6 +697,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn resolves_delta_full_noupdate_and_anti_rollback() {
         let cat = sample_catalog();
         let storage = StorageBackend::LocalFs {

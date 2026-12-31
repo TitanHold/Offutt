@@ -366,7 +366,7 @@ pub fn sha256_prefix(path: &Path, byte_len: u64) -> Result<[u8; 32]> {
     let mut remaining = byte_len;
 
     while remaining > 0 {
-        let to_read = (remaining.min(buf.len() as u64)) as usize;
+        let to_read = usize::try_from(remaining).unwrap_or(buf.len()).min(buf.len());
         let read = file.read(&mut buf[..to_read])?;
         if read == 0 {
             return Err(OffuttError::InvalidCatalog(format!(
@@ -464,7 +464,9 @@ fn push_field(msg: &mut Vec<u8>, field: &str) -> Result<()> {
             bytes.len()
         )));
     }
-    msg.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+    let len_u16 = u16::try_from(bytes.len())
+        .map_err(|_| OffuttError::Crypto(format!("signed field too long ({} bytes, max 255)", bytes.len())))?;
+    msg.extend_from_slice(&len_u16.to_le_bytes());
     msg.extend_from_slice(bytes);
     Ok(())
 }
@@ -674,6 +676,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn mldsa87_keygen_armored_roundtrip_and_context_separation() {
         let (pk, sk) = generate_mldsa87_keypair().unwrap();
         let dir = std::env::temp_dir().join(format!("offutt-mldsa-test-{}", std::process::id()));
@@ -785,6 +788,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn crau_metadata_size_parses_v2_and_rejects_bad_headers() {
         let dir = std::env::temp_dir().join(format!("offutt-crau-test-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -834,6 +838,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn rsa_ed25519_mldsa87_and_sha512_payload_roundtrip() {
         let (sk, pk) = generate_rsa_keypair(4096).unwrap();
         let dir = std::env::temp_dir().join(format!("offutt-crypto-test-{}", std::process::id()));
@@ -865,6 +870,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn rsa_rejects_2048_bit_keys_across_load_sign_and_verify() {
         use rsa::pkcs1::{EncodeRsaPrivateKey, EncodeRsaPublicKey};
         use rsa::pkcs8::{EncodePrivateKey, EncodePublicKey};
@@ -940,6 +946,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn write_secret_file_tightens_existing_0644_to_0600() {
         use std::os::unix::fs::PermissionsExt;
 
