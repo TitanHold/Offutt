@@ -441,3 +441,238 @@ fn publish_sign_and_verify_reject_2048_bit_rsa_keys() {
         "unexpected verify-payload stderr: {verify_err}"
     );
 }
+
+#[test]
+fn p384_hybrid_and_pure_mldsa87_cli_roundtrips() {
+    let root = std::env::temp_dir().join(format!("offutt-ctl-profiles-{}", std::process::id()));
+    let _guard = Tmp(root.clone());
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+
+    // 1. HybridP384MlDsa87 (--profile hybrid-p384-mldsa87) produces zero Ed25519 keys
+    let p384_keys = root.join("p384-keys");
+    let p384_storage = root.join("p384-payloads");
+    let p384_catalog = root.join("p384-catalog.json");
+    ok(&[
+        "keygen",
+        "--out-dir",
+        s(&p384_keys),
+        "--rsa-bits",
+        "4096",
+        "--profile",
+        "hybrid-p384-mldsa87",
+    ]);
+    assert!(!p384_keys.join("offutt-ed25519.key").exists());
+    assert!(!p384_keys.join("offutt-ed25519.pub").exists());
+
+    let rsa_key = p384_keys.join("update-payload-key.pem");
+    let rsa_pub = p384_keys.join("update-payload-key.pub.pem");
+    let p384_key = p384_keys.join("offutt-p384.key");
+    let p384_pub = p384_keys.join("offutt-p384.pub");
+    let ml_key = p384_keys.join("offutt-mldsa87.key");
+    let ml_pub = p384_keys.join("offutt-mldsa87.pub");
+
+    ok(&[
+        "init-catalog",
+        "--profile",
+        "hybrid-p384-mldsa87",
+        "--p384-key",
+        s(&p384_key),
+        "--mldsa87-key",
+        s(&ml_key),
+        "--mldsa87-pubkey",
+        s(&ml_pub),
+        "--rsa-pubkey",
+        s(&rsa_pub),
+        "--out",
+        s(&p384_catalog),
+    ]);
+
+    let payload_name = format!("titaniumos-{VERSION}-full.bin");
+    let payload = root.join(&payload_name);
+    write_crau(&payload, 64, b"p384-hybrid-payload-body");
+
+    ok(&[
+        "publish",
+        "--catalog",
+        s(&p384_catalog),
+        "--channel",
+        "stable",
+        "--version",
+        VERSION,
+        "--file",
+        s(&payload),
+        "--rsa-key",
+        s(&rsa_key),
+        "--p384-key",
+        s(&p384_key),
+        "--mldsa87-key",
+        s(&ml_key),
+        "--mldsa87-pubkey",
+        s(&ml_pub),
+        "--storage-dir",
+        s(&p384_storage),
+    ]);
+
+    let v_p384 = ok(&[
+        "verify-catalog",
+        "--catalog",
+        s(&p384_catalog),
+        "--p384-pubkey",
+        s(&p384_pub),
+        "--mldsa87-pubkey",
+        s(&ml_pub),
+        "--profile",
+        "ecdsa-p384+mldsa87",
+    ]);
+    assert!(v_p384.contains("profile=hybrid_p384_mldsa87"));
+
+    // Verify fails if policy requires pure-mldsa87
+    assert!(!run(&[
+        "verify-catalog",
+        "--catalog",
+        s(&p384_catalog),
+        "--p384-pubkey",
+        s(&p384_pub),
+        "--mldsa87-pubkey",
+        s(&ml_pub),
+        "--profile",
+        "pure-mldsa87",
+    ])
+    .status
+    .success());
+
+    let env_json: serde_json::Value = serde_json::from_str(&fs::read_to_string(&p384_catalog).unwrap()).unwrap();
+    let inner: serde_json::Value = serde_json::from_str(env_json["catalog_json"].as_str().unwrap()).unwrap();
+    let full = &inner["channels"]["stable"]["releases"][VERSION]["full_payload"];
+    assert!(full.get("payload_signature_ed25519").is_none());
+    ok(&[
+        "verify-payload",
+        "--file",
+        s(&p384_storage.join(&payload_name)),
+        "--rsa-pubkey",
+        s(&rsa_pub),
+        "--p384-pubkey",
+        s(&p384_pub),
+        "--mldsa87-pubkey",
+        s(&ml_pub),
+        "--metadata-sig",
+        full["metadata_signature_rsa"].as_str().unwrap(),
+        "--p384-sig",
+        full["payload_signature_p384"].as_str().unwrap(),
+        "--mldsa87-sig",
+        full["payload_signature_ml_dsa_87"].as_str().unwrap(),
+        "--channel",
+        "stable",
+        "--version",
+        VERSION,
+    ]);
+
+    ok(&[
+        "refresh-catalog",
+        "--catalog",
+        s(&p384_catalog),
+        "--p384-key",
+        s(&p384_key),
+        "--mldsa87-key",
+        s(&ml_key),
+        "--mldsa87-pubkey",
+        s(&ml_pub),
+    ]);
+
+    // 2. PureMlDsa87 (--profile pure-mldsa87) produces zero Ed25519/P-384 keys
+    let pure_keys = root.join("pure-keys");
+    let pure_storage = root.join("pure-payloads");
+    let pure_catalog = root.join("pure-catalog.json");
+    ok(&[
+        "keygen",
+        "--out-dir",
+        s(&pure_keys),
+        "--rsa-bits",
+        "4096",
+        "--profile",
+        "pure-mldsa87",
+    ]);
+    assert!(!pure_keys.join("offutt-ed25519.key").exists());
+    assert!(!pure_keys.join("offutt-p384.key").exists());
+
+    let pure_rsa_key = pure_keys.join("update-payload-key.pem");
+    let pure_rsa_pub = pure_keys.join("update-payload-key.pub.pem");
+    let pure_ml_key = pure_keys.join("offutt-mldsa87.key");
+    let pure_ml_pub = pure_keys.join("offutt-mldsa87.pub");
+
+    ok(&[
+        "init-catalog",
+        "--profile",
+        "mldsa87",
+        "--mldsa87-key",
+        s(&pure_ml_key),
+        "--mldsa87-pubkey",
+        s(&pure_ml_pub),
+        "--rsa-pubkey",
+        s(&pure_rsa_pub),
+        "--out",
+        s(&pure_catalog),
+    ]);
+
+    ok(&[
+        "publish",
+        "--catalog",
+        s(&pure_catalog),
+        "--channel",
+        "stable",
+        "--version",
+        VERSION,
+        "--file",
+        s(&payload),
+        "--rsa-key",
+        s(&pure_rsa_key),
+        "--mldsa87-key",
+        s(&pure_ml_key),
+        "--mldsa87-pubkey",
+        s(&pure_ml_pub),
+        "--storage-dir",
+        s(&pure_storage),
+    ]);
+
+    let v_pure = ok(&[
+        "verify-catalog",
+        "--catalog",
+        s(&pure_catalog),
+        "--mldsa87-pubkey",
+        s(&pure_ml_pub),
+        "--profile",
+        "pure-mldsa87",
+    ]);
+    assert!(v_pure.contains("profile=pure_mldsa87"));
+
+    let pure_summary_raw = ok(&[
+        "sign-payload",
+        "--profile",
+        "pure-mldsa87",
+        "--file",
+        s(&payload),
+        "--rsa-key",
+        s(&pure_rsa_key),
+        "--mldsa87-key",
+        s(&pure_ml_key),
+    ]);
+    let pure_summary: serde_json::Value = serde_json::from_str(&pure_summary_raw).unwrap();
+    assert!(pure_summary.get("payload_signature_ed25519").is_none());
+    assert!(pure_summary.get("payload_signature_p384").is_none());
+    ok(&[
+        "verify-payload",
+        "--profile",
+        "pure-mldsa87",
+        "--file",
+        s(&payload),
+        "--rsa-pubkey",
+        s(&pure_rsa_pub),
+        "--mldsa87-pubkey",
+        s(&pure_ml_pub),
+        "--metadata-sig",
+        pure_summary["metadata_signature_rsa"].as_str().unwrap(),
+        "--mldsa87-sig",
+        pure_summary["payload_signature_ml_dsa_87"].as_str().unwrap(),
+    ]);
+}

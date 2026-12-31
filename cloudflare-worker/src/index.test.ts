@@ -248,4 +248,77 @@ describe("offutt-edge worker", () => {
     );
     expect(oversized.status).toBe(413);
   });
+
+  test("serves hybrid_p384_mldsa87 and pure_mldsa87 profiles without emitting Ed25519/undefined", async () => {
+    const base = makeFixture(false);
+    const baseEnv = JSON.parse(base["catalog.json"]) as SignedCatalogEnvelope;
+    const baseCat = JSON.parse(baseEnv.catalog_json) as Catalog;
+    const reqXml = `<?xml version="1.0" encoding="UTF-8"?>
+<request protocol="3.0"><app appid="${APP_ID}" version="2026.12.28.0" track="stable-channel" board="amd64-titanium"><updatecheck/></app></request>`;
+
+    // 1. hybrid_p384_mldsa87
+    const p384Cat: Catalog = structuredClone(baseCat);
+    delete p384Cat.channels.stable.releases["2026.12.28.1"].full_payload.payload_signature_ed25519;
+    p384Cat.channels.stable.releases["2026.12.28.1"].full_payload.payload_signature_p384 = "P384SIG";
+    const p384Env: SignedCatalogEnvelope = {
+      catalog_json: JSON.stringify(p384Cat),
+      signing_profile: "hybrid_p384_mldsa87",
+      signature_p384: "CAT_P384",
+      p384_key_id: "p384kid1",
+      signature_ml_dsa_87: "CAT_PQC",
+      pqc_key_id: "pqckid1",
+      freshness_signature_p384: "FR_P384",
+      freshness_signature_ml_dsa_87: "FR_PQC",
+    };
+    const p384Bucket = createMockBucket({
+      "catalog.json": JSON.stringify(p384Env),
+      "payloads/titaniumos-2026.12.28.1-full.bin": base["payloads/titaniumos-2026.12.28.1-full.bin"],
+    });
+    const p384Xml = await (
+      await worker.fetch(
+        new Request("https://offutt.ca/service/update2", { method: "POST", body: reqXml }),
+        { OFFUTT_BUCKET: p384Bucket },
+      )
+    ).text();
+    expect(p384Xml).toContain('OffuttProfile="ecdsa-p384+mldsa87"');
+    expect(p384Xml).toContain('OffuttFreshnessP384="FR_P384"');
+    expect(p384Xml).toContain('OffuttSignatureP384="P384SIG"');
+    expect(p384Xml).not.toContain("Ed25519");
+    expect(p384Xml).not.toContain("undefined");
+
+    // 2. pure_mldsa87
+    const pureCat: Catalog = structuredClone(baseCat);
+    delete pureCat.channels.stable.releases["2026.12.28.1"].full_payload.payload_signature_ed25519;
+    const pureEnv: SignedCatalogEnvelope = {
+      catalog_json: JSON.stringify(pureCat),
+      signing_profile: "pure_mldsa87",
+      signature_ml_dsa_87: "CAT_PQC",
+      pqc_key_id: "pqckid1",
+      freshness_signature_ml_dsa_87: "FR_PQC",
+    };
+    const pureBucket = createMockBucket({
+      "catalog.json": JSON.stringify(pureEnv),
+      "payloads/titaniumos-2026.12.28.1-full.bin": base["payloads/titaniumos-2026.12.28.1-full.bin"],
+    });
+    const pureXml = await (
+      await worker.fetch(
+        new Request("https://offutt.ca/service/update2", { method: "POST", body: reqXml }),
+        { OFFUTT_BUCKET: pureBucket },
+      )
+    ).text();
+    expect(pureXml).toContain('OffuttProfile="mldsa87"');
+    expect(pureXml).toContain('OffuttFreshnessMlDsa87="FR_PQC"');
+    expect(pureXml).toContain('OffuttSignatureMlDsa87="PQCSIG"');
+    expect(pureXml).not.toContain("Ed25519");
+    expect(pureXml).not.toContain("P384");
+    expect(pureXml).not.toContain("undefined");
+
+    const channelsRes = await worker.fetch(
+      new Request("https://offutt.ca/api/v1/channels"),
+      { OFFUTT_BUCKET: pureBucket },
+    );
+    const channelsJson = (await channelsRes.json()) as { signing_profile: string; key_id?: string };
+    expect(channelsJson.signing_profile).toBe("pure_mldsa87");
+    expect(channelsJson.key_id).toBeUndefined();
+  });
 });

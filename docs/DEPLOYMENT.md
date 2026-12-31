@@ -4,14 +4,15 @@ This guide covers air-gapped key generation, publishing releases with `offutt-ct
 
 ## 1. Generate Signing Keys (Air-Gapped Host)
 
-Keep private keys (`offutt-ed25519.key`, `offutt-mldsa87.key`, `update-payload-key.pem`) offline on a dedicated signing machine:
+Keep private keys (`offutt-p384.key`, `offutt-mldsa87.key`, `update-payload-key.pem`, and legacy `offutt-ed25519.key` if used) offline on a dedicated signing machine:
 
 ```bash
-offutt-ctl keygen --out-dir ./offutt-keys --rsa-bits 4096
+# Default generates all keys; pass --profile hybrid-p384-mldsa87 or pure-mldsa87 for zero <384-bit keys
+offutt-ctl keygen --out-dir ./offutt-keys --rsa-bits 4096 --profile hybrid-p384-mldsa87
 ```
 
 Deploy only the public keys:
-- Copy `offutt-ed25519.pub` and `offutt-mldsa87.pub` to `/etc/offutt/` on the server and `/usr/share/update_engine/` in the TitaniumOS image.
+- Copy `offutt-p384.pub` (or legacy `offutt-ed25519.pub` for `hybrid-ed25519-mldsa87`, omitted for `pure-mldsa87`) and `offutt-mldsa87.pub` to `/etc/offutt/` on the server and `/usr/share/update_engine/` in the TitaniumOS image.
 - Copy `update-payload-key.pub.pem` to `/usr/share/update_engine/update-payload-key.pub.pem` in the TitaniumOS image.
 
 ## 2. Initialize & Publish a Release
@@ -20,7 +21,8 @@ Deploy only the public keys:
 offutt-ctl init-catalog \
   --app-id '{717A4105-A3D6-46E2-9E41-717A41050001}' \
   --board amd64-titanium \
-  --ed25519-key ./offutt-keys/offutt-ed25519.key \
+  --profile hybrid-p384-mldsa87 \
+  --p384-key ./offutt-keys/offutt-p384.key \
   --mldsa87-key ./offutt-keys/offutt-mldsa87.key \
   --mldsa87-pubkey ./offutt-keys/offutt-mldsa87.pub \
   --rsa-pubkey ./offutt-keys/update-payload-key.pub.pem \
@@ -34,12 +36,14 @@ offutt-ctl publish \
   --file ./titaniumos-2026.12.05.0-full.bin \
   --metadata-size 65536 \
   --rsa-key ./offutt-keys/update-payload-key.pem \
-  --ed25519-key ./offutt-keys/offutt-ed25519.key \
+  --p384-key ./offutt-keys/offutt-p384.key \
   --mldsa87-key ./offutt-keys/offutt-mldsa87.key \
   --mldsa87-pubkey ./offutt-keys/offutt-mldsa87.pub \
   --storage-dir /var/lib/offutt/payloads \
   --ttl-hours 168
 ```
+
+For post-2027 strict pure-PQC catalogs (`--profile pure-mldsa87`), omit `--p384-key` / `--ed25519-key` on `init-catalog`, `publish`, `refresh-catalog`, `sign-payload`, `verify-catalog`, and `verify-payload`.
 
 `--metadata-size` is optional for ChromiumOS `CrAU` payloads: `offutt-ctl` reads the metadata size from the payload header and refuses a value that disagrees with it. Non-`CrAU` files must pass `--metadata-size` explicitly. RSA payload keys must be at least 4096 bits.
 
@@ -48,8 +52,9 @@ Verify locally before pushing `catalog.json` to the online server:
 ```bash
 offutt-ctl verify-catalog \
   --catalog ./catalog.json \
-  --pubkey ./offutt-keys/offutt-ed25519.pub \
-  --mldsa87-pubkey ./offutt-keys/offutt-mldsa87.pub
+  --p384-pubkey ./offutt-keys/offutt-p384.pub \
+  --mldsa87-pubkey ./offutt-keys/offutt-mldsa87.pub \
+  --profile hybrid-p384-mldsa87
 offutt-ctl inspect --catalog ./catalog.json
 ```
 
@@ -59,10 +64,10 @@ offutt-ctl inspect --catalog ./catalog.json
 offutt-ctl verify-payload \
   --file /var/lib/offutt/payloads/titaniumos-2026.12.05.0-full.bin \
   --rsa-pubkey ./offutt-keys/update-payload-key.pub.pem \
-  --ed25519-pubkey ./offutt-keys/offutt-ed25519.pub \
+  --p384-pubkey ./offutt-keys/offutt-p384.pub \
   --mldsa87-pubkey ./offutt-keys/offutt-mldsa87.pub \
   --metadata-sig '<metadata_signature_rsa>' \
-  --payload-sig '<payload_signature_ed25519>' \
+  --p384-sig '<payload_signature_p384>' \
   --mldsa87-sig '<payload_signature_ml_dsa_87>' \
   --channel stable --version 2026.12.05.0
 ```
@@ -76,7 +81,7 @@ Devices refuse any Omaha response whose offline-signed freshness statement has e
 ```bash
 offutt-ctl refresh-catalog \
   --catalog ./catalog.json \
-  --ed25519-key ./offutt-keys/offutt-ed25519.key \
+  --p384-key ./offutt-keys/offutt-p384.key \
   --mldsa87-key ./offutt-keys/offutt-mldsa87.key \
   --mldsa87-pubkey ./offutt-keys/offutt-mldsa87.pub \
   --ttl-hours 168
@@ -86,7 +91,7 @@ This bumps `epoch` by one and sets a new `expires_at`, then push `catalog.json` 
 
 ## 3. Running `offutt-server`
 
-Copy `config/offutt.example.toml` to `/etc/offutt/offutt.toml`, ensure both `ed25519_pubkey_path` and `ml_dsa_87_pubkey_path` point to `/etc/offutt/offutt-ed25519.pub` and `/etc/offutt/offutt-mldsa87.pub`, configure `[storage]`, and run:
+Copy `config/offutt.example.toml` to `/etc/offutt/offutt.toml`, ensure `ml_dsa_87_pubkey_path` points to `/etc/offutt/offutt-mldsa87.pub` (and set `p384_pubkey_path` / `ed25519_pubkey_path` + optional `allowed_profiles` matching your profile), configure `[storage]`, and run:
 
 ### Systemd (Bare-Metal / VM)
 
@@ -157,11 +162,11 @@ For serverless hosting on `https://offutt.ca` alongside static Cloudflare Pages 
 
 ## 6. Post-Quantum TLS 1.3 Reverse Proxy (`https://offutt.ca`)
 
-Terminate TLS on Nginx (OpenSSL 3.5+ / BoringSSL), Caddy, or Cloudflare Edge in front of `127.0.0.1:8080` with **TLS 1.3** and hybrid post-quantum key agreement (`X25519MLKEM768`) enabled so update polling resists "Harvest Now, Decrypt Later" metadata traffic analysis:
+Terminate TLS on Nginx (OpenSSL 3.5+ / BoringSSL), Caddy, or Cloudflare Edge in front of `127.0.0.1:8080` with **TLS 1.3** and hybrid post-quantum key agreement (`X25519MLKEM768` with `secp384r1` classical fallback only; omit standalone `X25519` and `prime256v1`) so update polling resists "Harvest Now, Decrypt Later" metadata traffic analysis:
 
 ```nginx
-ssl_protocols TLSv1.3 TLSv1.2;
-ssl_ecdh_curve X25519MLKEM768:X25519:prime256v1;
+ssl_protocols TLSv1.3;
+ssl_ecdh_curve X25519MLKEM768:secp384r1;
 ssl_prefer_server_ciphers off;
 
 location = /metrics {

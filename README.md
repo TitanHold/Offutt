@@ -7,9 +7,9 @@
 
 ## Architecture
 
-- **`crates/offutt-core`**: Deterministic signed catalog model (`SignedCatalogEnvelope` schema v3), hybrid **Ed25519 + FIPS 204 ML-DSA-87** + RSA-4096 cryptographic primitives, streaming SHA-256 & **SHA-512** verification, anti-freeze expiration & monotonic epoch validation, Omaha v3 XML parser/renderer, and local/S3/R2 SigV4 storage abstraction.
-- **`crates/offutt-server`**: Pure-Rust Axum/Tokio HTTP server exposing `POST /service/update2` (Omaha v3), `GET /api/v1/channels`, `GET /api/v1/channels/{channel}/latest`, `GET /api/v1/catalog.json`, `GET /payloads/{filename}` (with full HTTP `Range` byte serving and immutable cache headers), `GET /healthz`, and privacy-safe `GET /metrics`. Supports atomic `SIGHUP` catalog reload with dual Ed25519 + ML-DSA-87 verification.
-- **`crates/offutt-ctl`**: Air-gapped release CLI for key generation (`Ed25519`, `ML-DSA-87`, `RSA-4096`), catalog initialization, full/delta payload signing, atomic catalog publishing, offline hybrid verification, enterprise envelope signing/verification (`titanium-enroll-v1`, `titanium-policy-v1`, `titanium-action-v1`), and `titanium-receipt-v1` verification.
+- **`crates/offutt-core`**: Deterministic signed catalog model (`SignedCatalogEnvelope` schema v3), multi-profile cryptographic primitives (**ECDSA P-384 + FIPS 204 ML-DSA-87**, post-2027 pure **ML-DSA-87**, and legacy **Ed25519 + ML-DSA-87**) + RSA-4096, streaming SHA-256 & **SHA-512** verification, anti-freeze expiration & monotonic epoch validation, Omaha v3 XML parser/renderer, and local/S3/R2 SigV4 storage abstraction.
+- **`crates/offutt-server`**: Pure-Rust Axum/Tokio HTTP server exposing `POST /service/update2` (Omaha v3), `GET /api/v1/channels`, `GET /api/v1/channels/{channel}/latest`, `GET /api/v1/catalog.json`, `GET /payloads/{filename}` (with full HTTP `Range` byte serving and immutable cache headers), `GET /healthz`, and privacy-safe `GET /metrics`. Supports atomic `SIGHUP` catalog reload with profile-enforced verification (`allowed_profiles`).
+- **`crates/offutt-ctl`**: Air-gapped release CLI for key generation (`ECDSA P-384`, `ML-DSA-87`, `RSA-4096`, legacy `Ed25519`) across `--profile` modes, catalog initialization, full/delta payload signing, atomic catalog publishing, offline verification, enterprise envelope signing/verification (`titanium-enroll-v1`, `titanium-policy-v1`, `titanium-action-v1`), and `titanium-receipt-v1` verification.
 
 ## Quickstart
 

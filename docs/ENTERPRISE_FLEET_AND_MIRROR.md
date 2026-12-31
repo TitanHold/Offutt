@@ -6,7 +6,7 @@
 
 ## 1. Domain-Separated Offline Signing Envelopes (`offutt-ctl`)
 
-All enterprise trust objects reuse Offutt's offline **Ed25519 + NIST FIPS 204 ML-DSA-87** dual-signature model (`key_id` and `pqc_key_id` computed as the first 8 bytes of SHA-256 of the raw public key in lowercase hex), ensuring neither Cloudflare nor a Synology NAS can forge policy, enrollment, or lifecycle actions.
+All enterprise trust objects support Offutt's three signing/verification profiles (`hybrid_p384_mldsa87`, post-2027 `pure_mldsa87`, and legacy backward-compatible `hybrid_ed25519_mldsa87`). `key_id` (Ed25519), `p384_key_id` (first 8 bytes of SHA-256 over the 97-byte uncompressed SEC1 P-384 public key), and `pqc_key_id` (first 8 bytes of SHA-256 over the raw ML-DSA-87 public key) are encoded as 16 lowercase hex chars, ensuring neither Cloudflare nor a Synology NAS can forge policy, enrollment, or lifecycle actions.
 
 | Object Type | Context / Domain Separator | Signed Canonical Bytes | Key Fields Bound |
 | :--- | :--- | :--- | :--- |
@@ -17,13 +17,14 @@ All enterprise trust objects reuse Offutt's offline **Ed25519 + NIST FIPS 204 ML
 ### Implemented `offutt-ctl` Subcommands
 ```bash
 # Generate offline organization authority keys (separate from OS OTA keys if desired)
-offutt-ctl ent-keygen --out-dir ./org-keys
+# Supports --profile all (default), hybrid-p384-mldsa87, pure-mldsa87, or hybrid-ed25519-mldsa87
+offutt-ctl ent-keygen --out-dir ./org-keys --profile hybrid-p384-mldsa87
 
 # Sign enrollment manifest (titanium-enroll-v1)
-offutt-ctl sign-enroll --in enroll.json --out enroll.signed.json --keys ./org-keys
+offutt-ctl sign-enroll --in enroll.json --out enroll.signed.json --keys ./org-keys --profile hybrid-p384-mldsa87
 
 # Sign policy bundle (titanium-policy-v1) with monotonic epoch & TTL
-offutt-ctl sign-policy --in policy.json --out policy.signed.json --epoch 42 --ttl-hours 168 --keys ./org-keys
+offutt-ctl sign-policy --in policy.json --out policy.signed.json --epoch 42 --ttl-hours 168 --keys ./org-keys --profile hybrid-p384-mldsa87
 
 # Sign single bounded lifecycle action (titanium-action-v1)
 offutt-ctl sign-action \
@@ -34,15 +35,16 @@ offutt-ctl sign-action \
   --action REVOKE_AUTH_LEASE \
   --ttl-minutes 60 \
   --keys ./org-keys \
+  --profile hybrid-p384-mldsa87 \
   --out act-19.signed.json
 
-# Offline verification (fails if either Ed25519 or ML-DSA-87 fails or expired)
-offutt-ctl verify-envelope --in policy.signed.json --keys ./org-keys
+# Offline verification (fails if required profile signature(s) fail, profile disallowed, or expired)
+offutt-ctl verify-envelope --in policy.signed.json --keys ./org-keys --profile hybrid-p384-mldsa87
 
-# Verify device-signed titanium-receipt-v1 action completion receipt
+# Verify device-signed titanium-receipt-v1 action completion receipt (ECDSA P-384 or legacy Ed25519)
 offutt-ctl verify-receipt \
   --in act-19.receipt.json \
-  --device-pubkey ./device-ed25519.pub \
+  --device-pubkey ./device-p384.pub \
   --expected-org corp.example \
   --expected-device-id d-7f3a91c0 \
   --expected-action-id act-20261228-00019 \

@@ -5,10 +5,11 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use chrono::Utc;
-use offutt_core::crypto::{load_ed25519_verifying_key, load_mldsa87_public_key};
+use offutt_core::catalog::CatalogVerifyingKeys;
+use offutt_core::crypto::{load_ed25519_verifying_key, load_mldsa87_public_key, load_p384_verifying_key};
 use offutt_server::build_router;
 use offutt_server::config::OffuttConfig;
-use offutt_server::state::{load_and_verify_catalog, AppState};
+use offutt_server::state::{load_and_verify_catalog_with_keys, AppState};
 use tokio::net::TcpListener;
 #[cfg(unix)]
 use tracing::error;
@@ -30,12 +31,23 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|| PathBuf::from("/etc/offutt/offutt.toml"));
 
     let config = OffuttConfig::load(&config_path)?;
-    let verifying_key = load_ed25519_verifying_key(&config.catalog.ed25519_pubkey_path).with_context(|| {
-        format!(
-            "failed to load Ed25519 public key '{}'",
-            config.catalog.ed25519_pubkey_path.display()
-        )
-    })?;
+    let verifying_key = config
+        .catalog
+        .ed25519_pubkey_path
+        .as_deref()
+        .map(|p| {
+            load_ed25519_verifying_key(p)
+                .with_context(|| format!("failed to load Ed25519 public key '{}'", p.display()))
+        })
+        .transpose()?;
+    let p384_verifying_key = config
+        .catalog
+        .p384_pubkey_path
+        .as_deref()
+        .map(|p| {
+            load_p384_verifying_key(p).with_context(|| format!("failed to load P-384 public key '{}'", p.display()))
+        })
+        .transpose()?;
     let pqc_verifying_key = load_mldsa87_public_key(&config.catalog.ml_dsa_87_pubkey_path).with_context(|| {
         format!(
             "failed to load ML-DSA-87 public key '{}'",
@@ -43,29 +55,36 @@ async fn main() -> Result<()> {
         )
     })?;
 
-    let loaded = load_and_verify_catalog(
+    let verifying_keys = CatalogVerifyingKeys {
+        ed25519: verifying_key,
+        p384: p384_verifying_key,
+        mldsa87: pqc_verifying_key,
+        allowed_profiles: config.catalog.allowed_profiles.clone(),
+    };
+
+    let loaded = load_and_verify_catalog_with_keys(
         &config.catalog.path,
-        &verifying_key,
-        &pqc_verifying_key,
+        &verifying_keys,
         Utc::now(),
         config.security.enforce_catalog_expiry,
     )?;
 
     info!(
+        profile = %loaded.envelope.effective_profile(),
         epoch = loaded.catalog.epoch,
         board = %loaded.catalog.board,
         expires_at = %loaded.catalog.expires_at,
-        key_id = %loaded.envelope.key_id,
+        key_id = %loaded.envelope.key_id.as_deref().unwrap_or("<none>"),
+        p384_key_id = %loaded.envelope.p384_key_id.as_deref().unwrap_or("<none>"),
         pqc_key_id = %loaded.envelope.pqc_key_id,
-        "verified initial hybrid-signed Offutt catalog"
+        "verified initial Offutt catalog"
     );
 
     let storage = config.build_storage_backend()?;
-    let state = AppState::new(
+    let state = AppState::new_with_keys(
         loaded,
         storage,
-        verifying_key,
-        pqc_verifying_key,
+        verifying_keys,
         config.security.enforce_catalog_expiry,
         config.security.max_omaha_body_bytes,
     )

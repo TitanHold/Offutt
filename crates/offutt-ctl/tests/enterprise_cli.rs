@@ -6,8 +6,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use offutt_core::crypto::{load_ed25519_verifying_key, load_mldsa87_public_key};
-use offutt_core::enterprise::{ed25519_pubkey_to_b64, mldsa87_pubkey_to_b64};
+use offutt_core::crypto::{
+    generate_p384_keypair, load_ed25519_verifying_key, load_mldsa87_public_key, load_p384_verifying_key,
+    p384_pubkey_to_b64,
+};
+use offutt_core::enterprise::{ed25519_pubkey_to_b64, mldsa87_pubkey_to_b64, sign_action_receipt_p384};
 
 fn corrupt_b64_preserving_len(b64: &str) -> String {
     let mut chars: Vec<char> = b64.chars().collect();
@@ -534,4 +537,156 @@ fn enterprise_cli_roundtrip_and_negative_security_paths() {
     ])
     .status
     .success());
+}
+
+#[test]
+fn enterprise_cli_p384_hybrid_and_pure_mldsa87_roundtrip() {
+    let root = std::env::temp_dir().join(format!("offutt-ent-profiles-cli-{}", std::process::id()));
+    let _guard = Tmp(root.clone());
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+
+    // 1. HybridP384MlDsa87 org keys (zero Ed25519 keys on disk)
+    let p384_keys = root.join("p384-org-keys");
+    ok(&[
+        "ent-keygen",
+        "--out-dir",
+        s(&p384_keys),
+        "--profile",
+        "hybrid-p384-mldsa87",
+    ]);
+    assert!(!p384_keys.join("org-ed25519.key").exists());
+    assert!(p384_keys.join("org-p384.pub").is_file());
+    assert!(p384_keys.join("org-mldsa87.pub").is_file());
+
+    let p384_vk = load_p384_verifying_key(&p384_keys.join("org-p384.pub")).unwrap();
+    let pqc_pk = load_mldsa87_public_key(&p384_keys.join("org-mldsa87.pub")).unwrap();
+
+    let enroll_in = root.join("p384-enroll.json");
+    let enroll_out = root.join("p384-enroll.signed.json");
+    let enroll_json = serde_json::json!({
+        "schema": "titanium-enroll-v1",
+        "org_id": "corp.example",
+        "org_display_name": "Example Organization",
+        "backend_mode": "synology_tier_a",
+        "issued_at": "2026-12-20T08:00:00Z",
+        "expires_at": "2027-01-20T08:00:00Z",
+        "epoch": 1,
+        "endpoints": {
+            "policy_url": "https://fleet.nas.corp.internal/titaniumos/policies/"
+        },
+        "trust_anchors": {
+            "org_p384_pubkey_b64": p384_pubkey_to_b64(&p384_vk),
+            "org_mldsa87_pubkey_b64": mldsa87_pubkey_to_b64(&pqc_pk),
+            "org_tls_ca_pem_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "device_pin": {
+            "allow_re_enroll_same_org": true,
+            "require_tpm_ek_attestation": true,
+            "require_chaps_mtls": true
+        }
+    });
+    fs::write(&enroll_in, serde_json::to_string_pretty(&enroll_json).unwrap()).unwrap();
+    ok(&[
+        "sign-enroll",
+        "--in",
+        s(&enroll_in),
+        "--out",
+        s(&enroll_out),
+        "--keys",
+        s(&p384_keys),
+        "--ttl-hours",
+        "720",
+    ]);
+    let v_p384 = ok(&[
+        "verify-envelope",
+        "--in",
+        s(&enroll_out),
+        "--keys",
+        s(&p384_keys),
+        "--profile",
+        "hybrid-p384-mldsa87",
+    ]);
+    assert!(v_p384.contains("profile=hybrid_p384_mldsa87"));
+    assert!(!run(&[
+        "verify-envelope",
+        "--in",
+        s(&enroll_out),
+        "--keys",
+        s(&p384_keys),
+        "--profile",
+        "pure-mldsa87",
+    ])
+    .status
+    .success());
+
+    // 2. PureMlDsa87 org keys (zero classical keys on disk)
+    let pure_keys = root.join("pure-org-keys");
+    ok(&["ent-keygen", "--out-dir", s(&pure_keys), "--profile", "pure-mldsa87"]);
+    assert!(!pure_keys.join("org-ed25519.key").exists());
+    assert!(!pure_keys.join("org-p384.key").exists());
+
+    let pure_action_out = root.join("pure-act.signed.json");
+    ok(&[
+        "sign-action",
+        "--org",
+        "corp.example",
+        "--device-id",
+        "d-7f3a91c0",
+        "--tpm-ek-sha256",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "--seq",
+        "21",
+        "--action",
+        "FORCE_OTA_CHECK",
+        "--ttl-minutes",
+        "60",
+        "--keys",
+        s(&pure_keys),
+        "--out",
+        s(&pure_action_out),
+    ]);
+    let v_pure = ok(&[
+        "verify-envelope",
+        "--in",
+        s(&pure_action_out),
+        "--keys",
+        s(&pure_keys),
+        "--profile",
+        "pure-mldsa87",
+        "--last-action-seq",
+        "20",
+    ]);
+    assert!(v_pure.contains("profile=pure_mldsa87"));
+
+    // 3. P-384 device receipt verification via `verify-receipt`
+    let (dev_p384_sk, dev_p384_vk) = generate_p384_keypair();
+    let dev_p384_b64 = p384_pubkey_to_b64(&dev_p384_vk);
+    let rcpt = offutt_core::enterprise::ActionReceipt {
+        schema: offutt_core::enterprise::RECEIPT_SCHEMA.into(),
+        org_id: "corp.example".into(),
+        device_id: "d-7f3a91c0".into(),
+        action_id: "act-20261220-00021".into(),
+        action_seq: 21,
+        action: offutt_core::enterprise::LifecycleAction::ForceOtaCheck,
+        status: offutt_core::enterprise::ActionStatus::Executed,
+        completed_at: chrono::DateTime::parse_from_rfc3339("2026-12-20T12:30:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc),
+    };
+    let rcpt_wire = sign_action_receipt_p384(&rcpt, &dev_p384_sk).unwrap();
+    let rcpt_path = root.join("p384-receipt.signed.json");
+    fs::write(&rcpt_path, serde_json::to_vec_pretty(&rcpt_wire).unwrap()).unwrap();
+    let v_rcpt = ok(&[
+        "verify-receipt",
+        "--in",
+        s(&rcpt_path),
+        "--device-pubkey",
+        &dev_p384_b64,
+        "--expected-org",
+        "corp.example",
+        "--expected-seq",
+        "21",
+    ]);
+    assert!(v_rcpt.contains("Receipt OK: schema=titanium-receipt-v1"));
 }

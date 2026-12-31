@@ -2,6 +2,22 @@ export const MAX_OMAHA_REQUEST_BYTES = 64 * 1024;
 export const MAX_OMAHA_APPS = 16;
 export const CATALOG_SCHEMA_VERSION = 3;
 
+export type SigningProfile =
+  | "hybrid_ed25519_mldsa87"
+  | "hybrid_p384_mldsa87"
+  | "pure_mldsa87";
+
+export function omahaProfileAttr(profile: SigningProfile): string {
+  switch (profile) {
+    case "hybrid_ed25519_mldsa87":
+      return "ed25519+mldsa87";
+    case "hybrid_p384_mldsa87":
+      return "ecdsa-p384+mldsa87";
+    case "pure_mldsa87":
+      return "mldsa87";
+  }
+}
+
 export interface PayloadArtifact {
   filename: string;
   size: number;
@@ -11,7 +27,8 @@ export interface PayloadArtifact {
   sha512_hex: string;
   metadata_size: number;
   metadata_signature_rsa: string;
-  payload_signature_ed25519: string;
+  payload_signature_ed25519?: string | null;
+  payload_signature_p384?: string | null;
   payload_signature_ml_dsa_87: string;
   is_delta: boolean;
   source_version: string | null;
@@ -48,11 +65,15 @@ export interface Catalog {
 
 export interface SignedCatalogEnvelope {
   catalog_json: string;
-  signature_ed25519: string;
-  key_id: string;
+  signing_profile?: SigningProfile | null;
+  signature_ed25519?: string | null;
+  key_id?: string | null;
+  signature_p384?: string | null;
+  p384_key_id?: string | null;
   signature_ml_dsa_87: string;
   pqc_key_id: string;
-  freshness_signature_ed25519: string;
+  freshness_signature_ed25519?: string | null;
+  freshness_signature_p384?: string | null;
   freshness_signature_ml_dsa_87: string;
 }
 
@@ -401,10 +422,21 @@ export function renderOmahaResponse(
   const elapsedSeconds = ((Math.floor(nowMs / 1000) % 86_400) + 86_400) % 86_400;
   const freshEpoch = String(catalog.epoch);
   const freshExpires = String(Math.floor(Date.parse(catalog.expires_at) / 1000));
+  const profileAttr = envelope.signing_profile
+    ? ` OffuttProfile="${escapeXmlAttr(omahaProfileAttr(envelope.signing_profile))}"`
+    : "";
+  const freshEdAttr = envelope.freshness_signature_ed25519
+    ? ` OffuttFreshnessEd25519="${escapeXmlAttr(envelope.freshness_signature_ed25519)}"`
+    : "";
+  const freshP384Attr = envelope.freshness_signature_p384
+    ? ` OffuttFreshnessP384="${escapeXmlAttr(envelope.freshness_signature_p384)}"`
+    : "";
   const freshAttrs =
     ` OffuttEpoch="${escapeXmlAttr(freshEpoch)}"` +
     ` OffuttExpires="${escapeXmlAttr(freshExpires)}"` +
-    ` OffuttFreshnessEd25519="${escapeXmlAttr(envelope.freshness_signature_ed25519)}"` +
+    profileAttr +
+    freshEdAttr +
+    freshP384Attr +
     ` OffuttFreshnessMlDsa87="${escapeXmlAttr(envelope.freshness_signature_ml_dsa_87)}"`;
 
   const parts: string[] = [
@@ -427,13 +459,19 @@ export function renderOmahaResponse(
       const p = d.payload;
       const fp = `1.${p.sha256_hex}`;
       const deadlineAttr = d.deadline ? ` deadline="${escapeXmlAttr(d.deadline)}"` : "";
+      const sigEdAttr = p.payload_signature_ed25519
+        ? ` OffuttSignatureEd25519="${escapeXmlAttr(p.payload_signature_ed25519)}"`
+        : "";
+      const sigP384Attr = p.payload_signature_p384
+        ? ` OffuttSignatureP384="${escapeXmlAttr(p.payload_signature_p384)}"`
+        : "";
       parts.push(
         `<app appid="${escapeXmlAttr(d.app_id)}" status="ok">` +
           `<updatecheck status="ok"${freshAttrs}>` +
           `<urls><url codebase="${escapeXmlAttr(d.codebase_url)}"/></urls>` +
           `<manifest version="${escapeXmlAttr(d.target_version)}">` +
           `<packages><package name="${escapeXmlAttr(p.filename)}" hash_sha256="${escapeXmlAttr(p.sha256_hex)}" fp="${escapeXmlAttr(fp)}" size="${p.size}" required="true"/></packages>` +
-          `<actions><action event="postinstall" ChromeOSVersion="${escapeXmlAttr(d.target_version)}" sha256="${escapeXmlAttr(p.sha256_b64)}" MetadataSize="${p.metadata_size}" MetadataSignatureRsa="${escapeXmlAttr(p.metadata_signature_rsa)}" IsDeltaPayload="${p.is_delta ? "true" : "false"}" MaxDaysToScatter="${d.max_days_to_scatter}" DisablePayloadBackoff="false" OffuttSha512="${escapeXmlAttr(p.sha512_b64)}" OffuttSignatureEd25519="${escapeXmlAttr(p.payload_signature_ed25519)}" OffuttSignatureMlDsa87="${escapeXmlAttr(p.payload_signature_ml_dsa_87)}"${deadlineAttr}/></actions>` +
+          `<actions><action event="postinstall" ChromeOSVersion="${escapeXmlAttr(d.target_version)}" sha256="${escapeXmlAttr(p.sha256_b64)}" MetadataSize="${p.metadata_size}" MetadataSignatureRsa="${escapeXmlAttr(p.metadata_signature_rsa)}" IsDeltaPayload="${p.is_delta ? "true" : "false"}" MaxDaysToScatter="${d.max_days_to_scatter}" DisablePayloadBackoff="false" OffuttSha512="${escapeXmlAttr(p.sha512_b64)}"${sigEdAttr}${sigP384Attr} OffuttSignatureMlDsa87="${escapeXmlAttr(p.payload_signature_ml_dsa_87)}"${deadlineAttr}/></actions>` +
           `</manifest></updatecheck></app>`,
       );
     }

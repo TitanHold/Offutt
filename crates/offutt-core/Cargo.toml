@@ -15,6 +15,7 @@ ed25519-dalek.workspace = true
 fips204.workspace = true
 hex.workspace = true
 hmac.workspace = true
+p384.workspace = true
 quick-xml.workspace = true
 rand.workspace = true
 rsa.workspace = true
