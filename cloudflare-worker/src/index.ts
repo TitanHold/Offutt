@@ -232,7 +232,7 @@ export default {
       }
 
       const latestMatch = /^\/api\/v1\/channels\/([^/]+)\/latest$/.exec(path);
-      if (latestMatch && (method === "GET" || method === "HEAD")) {
+      if (latestMatch && latestMatch[1] !== undefined && (method === "GET" || method === "HEAD")) {
         let decodedChannel: string;
         try {
           decodedChannel = decodeURIComponent(latestMatch[1]);

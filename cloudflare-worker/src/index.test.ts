@@ -223,7 +223,7 @@ describe("offutt-edge worker", () => {
     expect(channels.status).toBe(200);
     const channelsJson = (await channels.json()) as { epoch: number; channels: Record<string, { latest_version: string }> };
     expect(channelsJson.epoch).toBe(4);
-    expect(channelsJson.channels.stable.latest_version).toBe("2026.12.28.1");
+    expect(channelsJson.channels.stable?.latest_version).toBe("2026.12.28.1");
 
     const latest = await worker.fetch(new Request("https://offutt.ca/api/v1/channels/stable-channel/latest"), env);
     expect(latest.status).toBe(200);
@@ -251,15 +251,24 @@ describe("offutt-edge worker", () => {
 
   test("serves hybrid_p384_mldsa87 and pure_mldsa87 profiles without emitting Ed25519/undefined", async () => {
     const base = makeFixture(false);
-    const baseEnv = JSON.parse(base["catalog.json"]) as SignedCatalogEnvelope;
+    const catalogJson = base["catalog.json"];
+    const payloadBin = base["payloads/titaniumos-2026.12.28.1-full.bin"];
+    if (catalogJson === undefined || payloadBin === undefined) {
+      throw new Error("missing fixture entries");
+    }
+    const baseEnv = JSON.parse(catalogJson) as SignedCatalogEnvelope;
     const baseCat = JSON.parse(baseEnv.catalog_json) as Catalog;
     const reqXml = `<?xml version="1.0" encoding="UTF-8"?>
 <request protocol="3.0"><app appid="${APP_ID}" version="2026.12.28.0" track="stable-channel" board="amd64-titanium"><updatecheck/></app></request>`;
 
     // 1. hybrid_p384_mldsa87
     const p384Cat: Catalog = structuredClone(baseCat);
-    delete p384Cat.channels.stable.releases["2026.12.28.1"].full_payload.payload_signature_ed25519;
-    p384Cat.channels.stable.releases["2026.12.28.1"].full_payload.payload_signature_p384 = "P384SIG";
+    const p384Release = p384Cat.channels.stable?.releases["2026.12.28.1"];
+    if (!p384Release) {
+      throw new Error("missing p384 fixture release");
+    }
+    delete p384Release.full_payload.payload_signature_ed25519;
+    p384Release.full_payload.payload_signature_p384 = "P384SIG";
     const p384Env: SignedCatalogEnvelope = {
       catalog_json: JSON.stringify(p384Cat),
       signing_profile: "hybrid_p384_mldsa87",
@@ -272,7 +281,7 @@ describe("offutt-edge worker", () => {
     };
     const p384Bucket = createMockBucket({
       "catalog.json": JSON.stringify(p384Env),
-      "payloads/titaniumos-2026.12.28.1-full.bin": base["payloads/titaniumos-2026.12.28.1-full.bin"],
+      "payloads/titaniumos-2026.12.28.1-full.bin": payloadBin,
     });
     const p384Xml = await (
       await worker.fetch(
@@ -288,7 +297,11 @@ describe("offutt-edge worker", () => {
 
     // 2. pure_mldsa87
     const pureCat: Catalog = structuredClone(baseCat);
-    delete pureCat.channels.stable.releases["2026.12.28.1"].full_payload.payload_signature_ed25519;
+    const pureRelease = pureCat.channels.stable?.releases["2026.12.28.1"];
+    if (!pureRelease) {
+      throw new Error("missing pure fixture release");
+    }
+    delete pureRelease.full_payload.payload_signature_ed25519;
     const pureEnv: SignedCatalogEnvelope = {
       catalog_json: JSON.stringify(pureCat),
       signing_profile: "pure_mldsa87",
@@ -298,7 +311,7 @@ describe("offutt-edge worker", () => {
     };
     const pureBucket = createMockBucket({
       "catalog.json": JSON.stringify(pureEnv),
-      "payloads/titaniumos-2026.12.28.1-full.bin": base["payloads/titaniumos-2026.12.28.1-full.bin"],
+      "payloads/titaniumos-2026.12.28.1-full.bin": payloadBin,
     });
     const pureXml = await (
       await worker.fetch(
