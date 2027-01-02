@@ -166,8 +166,10 @@ export function parseReleaseVersion(raw: string): bigint[] | null {
 
 export function compareVersions(a: bigint[], b: bigint[]): number {
   for (let i = 0; i < 4; i++) {
-    if (a[i] < b[i]) return -1;
-    if (a[i] > b[i]) return 1;
+    const av = a[i] ?? 0n;
+    const bv = b[i] ?? 0n;
+    if (av < bv) return -1;
+    if (av > bv) return 1;
   }
   return 0;
 }
@@ -195,8 +197,11 @@ function parseAttributes(rawAttrs: string): Record<string, string> {
   const attrRe = /([A-Za-z_:][A-Za-z0-9_.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
   let m: RegExpExecArray | null;
   while ((m = attrRe.exec(rawAttrs)) !== null) {
+    const key = m[1];
     const val = m[2] !== undefined ? m[2] : m[3];
-    attrs[m[1]] = decodeXmlEntities(val);
+    if (key !== undefined && val !== undefined) {
+      attrs[key] = decodeXmlEntities(val);
+    }
   }
   return attrs;
 }
@@ -322,7 +327,7 @@ export async function rolloutBucket(version: string, cohort: string): Promise<nu
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
   let word = 0n;
   for (let i = 0; i < 8; i++) {
-    word = (word << 8n) | BigInt(digest[i]);
+    word = (word << 8n) | BigInt(digest[i] ?? 0);
   }
   return Number((word * 100n) >> 64n);
 }
@@ -392,10 +397,11 @@ export async function resolveUpdate(
 
   // Exact trimmed string match only: v2 Ed25519 + ML-DSA-87 signatures bind literal source_version.
   const trimmedVer = app.version.trim();
-  const payload =
+  const deltaPayload =
     app.delta_okay && allowDelta && Object.prototype.hasOwnProperty.call(release.delta_payloads, trimmedVer)
       ? release.delta_payloads[trimmedVer]
-      : release.full_payload;
+      : undefined;
+  const payload = deltaPayload ?? release.full_payload;
 
   return {
     kind: "update",
