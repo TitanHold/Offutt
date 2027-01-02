@@ -15,16 +15,16 @@ FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates tzdata \
     && rm -rf /var/lib/apt/lists/* \
-    && groupadd --system offutt \
-    && useradd --system --gid offutt --home-dir /var/lib/offutt --shell /usr/sbin/nologin offutt \
+    && groupadd --system --gid 10001 offutt \
+    && useradd --system --uid 10001 --gid 10001 --home-dir /var/lib/offutt --shell /usr/sbin/nologin offutt \
     && mkdir -p /etc/offutt /var/lib/offutt/payloads \
-    && chown -R offutt:offutt /var/lib/offutt
+    && chown -R 10001:10001 /var/lib/offutt
 
 COPY --from=builder /build/target/release/offutt-server /usr/local/bin/offutt-server
 COPY --from=builder /build/target/release/offutt-ctl /usr/local/bin/offutt-ctl
 COPY config/offutt.example.toml /etc/offutt/offutt.toml
 
-USER offutt
+USER 10001:10001
 EXPOSE 8080
 
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s \
